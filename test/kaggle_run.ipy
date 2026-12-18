@@ -1,0 +1,20 @@
+# One fresh student per cell execution. Set ROOT only for a custom dataset mount.
+%cd /kaggle/working/KD-SBIR-student-triplet-cls
+import subprocess
+import sys
+
+DATASET = "sketchy_2"  # sketchy_1, sketchy_2, tuberlin, quickdraw
+ROOT = None
+command = [
+    sys.executable, "-u", "-m", "src.train_student",
+    "--dataset", DATASET, "--weights", "models/openai_b32/ViT-B-32.pt",
+    "--device", "cuda", "--epochs", "5", "--batch_size", "64",
+    "--test_batch_size", "128", "--workers", "4",
+    "--n_ctx_visual", "3", "--prompt_depth", "12",
+    "--lr", "0.11", "--momentum", "0.95", "--weight_decay", "1e-4",
+    "--margin", "0.3", "--lambda_domain", "2", "--lambda_modality", "2",
+    "--seed", "42", "--output-dir", "/kaggle/working/student_results",
+]
+if ROOT:
+    command.extend(["--root", str(ROOT)])
+subprocess.run(command, check=True)
