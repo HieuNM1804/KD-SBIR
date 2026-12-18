@@ -17,6 +17,7 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from src.dataset import TrainDataset, ValidDataset, WorkerInvariantSampler
 from src.data_config import UNSEEN_CLASSES
 from src.model import ZS_SBIR, default_teacher_cache_path
+from src.teachers import TEACHERS
 
 
 def seed_everything(seed):
@@ -83,7 +84,7 @@ def get_loaders(args):
     return train_loader, val_sketch_loader, val_photo_loader
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--root",
@@ -109,7 +110,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--n_ctx_visual",
         type=int,
-        default=4,
+        default=3,
         help=(
             "Number of independent random deep visual-prompt tokens per "
             "modality; 0 disables visual prompts."
@@ -129,26 +130,26 @@ if __name__ == "__main__":
         default=42,
         help="Random seed for Python, NumPy, PyTorch, and DataLoader workers.",
     )
-    parser.add_argument("--lr", type=float, default=4e-5)
+    parser.add_argument("--lr", type=float, default=0.11)
     parser.add_argument(
         "--momentum",
         type=float,
-        default=0.9,
+        default=0.95,
         help="SGD momentum for student optimization.",
     )
     parser.add_argument(
         "--weight_decay",
         type=float,
-        default=1e-3,
+        default=1e-4,
         help="SGD weight decay for student optimization.",
     )
     parser.add_argument("--batch_size", type=int, default=64)
     parser.add_argument("--test_batch_size", type=int, default=1024)
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument(
         "--workers",
         type=int,
-        default=4,
+        default=8,
         help="Number of DataLoader workers; sample RNG is worker-count invariant.",
     )
     parser.add_argument(
@@ -164,9 +165,15 @@ if __name__ == "__main__":
         help="Disable the tqdm progress bar.",
     )
     parser.add_argument(
+        "--teacher",
+        choices=tuple(TEACHERS),
+        default="dfn5b_h14",
+        help="Select one teacher. The student backbone is set separately by --backbone.",
+    )
+    parser.add_argument(
         "--teacher_n_ctx_visual",
         type=int,
-        default=3,
+        default=9,
         help="Number of independent visual prompt tokens per teacher modality.",
     )
     parser.add_argument(
@@ -184,14 +191,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--teacher_prompt_lr",
         type=float,
-        default=2e-5,
+        default=0.03,
         help="SGD learning rate for teacher prompt pretraining.",
     )
     parser.add_argument(
         "--teacher_prompt_seed",
         type=int,
-        default=None,
-        help="Teacher-prompt initialization seed; defaults to --seed.",
+        default=42,
+        help="Teacher-prompt initialization seed (default: 42).",
     )
     parser.add_argument(
         "--teacher_prompt_gradient_checkpointing",
@@ -222,11 +229,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--teacher_pretrain_epochs",
         type=int,
-        default=0,
+        default=1,
         help=(
             "Pretrain teacher visual prompts for this many epochs, freeze them, "
             "materialize tuned features before student training. Set 0 to "
-            "use the original frozen DFN5B teacher."
+            "use the selected teacher with its original frozen weights."
         ),
     )
     parser.add_argument(
@@ -253,7 +260,7 @@ if __name__ == "__main__":
         default="",
         help=(
             "Optional .pt file for persistent prompt-tuned teacher features and "
-            "text targets. Existing compatible files skip DFN5B entirely."
+            "text targets. Ignored when --teacher_pretrain_epochs is 0."
         ),
     )
     parser.add_argument(
@@ -276,11 +283,11 @@ if __name__ == "__main__":
         default=1.5,
         help="Weight for the teacher prompt retrieval loss.",
     )
-    parser.add_argument("--teacher_triplet_margin", type=float, default=0.2)
+    parser.add_argument("--teacher_triplet_margin", type=float, default=0.3)
     parser.add_argument(
         "--lambda_domain",
         type=float,
-        default=3.0,
+        default=2.0,
         help="Weight for sketch-photo domain distillation.",
     )
     parser.add_argument(
@@ -292,7 +299,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--lambda_modality",
         type=float,
-        default=0.0,
+        default=2.0,
         help=(
             "Shared weight for the sum of photo-text and sketch-text "
             "modality distillation losses."
@@ -307,14 +314,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--photo_text_kd_temperature",
         type=float,
-        default=None,
-        help="Photo-text KD temperature; defaults to the shared temperature.",
+        default=0.15,
+        help="Photo-text KD temperature (default: 0.15).",
     )
     parser.add_argument(
         "--sketch_text_kd_temperature",
         type=float,
-        default=None,
-        help="Sketch-text KD temperature; defaults to the shared temperature.",
+        default=0.02,
+        help="Sketch-text KD temperature (default: 0.02).",
     )
     parser.add_argument(
         "--exp_name",
@@ -322,7 +329,7 @@ if __name__ == "__main__":
         default="teacher_visual_student_visual_only",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.teacher_prompt_seed is None:
         args.teacher_prompt_seed = args.seed
     if args.photo_text_kd_temperature is None:
@@ -369,6 +376,15 @@ if __name__ == "__main__":
         parser.error("--photo_text_kd_temperature must be greater than 0.")
     if args.sketch_text_kd_temperature <= 0:
         parser.error("--sketch_text_kd_temperature must be greater than 0.")
+    return args
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    print(
+        f"[Teacher] selected={args.teacher}, "
+        f"teacher_pretrain_epochs={args.teacher_pretrain_epochs}"
+    )
     logger = TensorBoardLogger("tb_logs", name=args.exp_name)
 
     checkpoint_callback = ModelCheckpoint(
@@ -388,23 +404,11 @@ if __name__ == "__main__":
         )
         print(f"[Teacher Cache] automatic path: {args.teacher_cache_path}")
 
-    cache_exists = bool(args.teacher_cache_path) and os.path.isfile(
-        args.teacher_cache_path
-    )
-    if (
-        args.teacher_cache_path
-        and (args.rebuild_teacher_cache or not cache_exists)
-        and args.teacher_pretrain_epochs == 0
+    if args.teacher_pretrain_epochs == 0 and (
+        args.teacher_cache_path or args.rebuild_teacher_cache
     ):
-        parser.error(
-            "Creating a persistent teacher cache requires "
-            "--teacher_pretrain_epochs greater than 0."
-        )
-    if args.rebuild_teacher_cache and not args.teacher_cache_path:
-        parser.error(
-            "--rebuild_teacher_cache requires --teacher_cache_path or "
-            "--teacher_pretrain_epochs greater than 0."
-        )
+        print("[Teacher] Using original weights. Ignoring prompt cache options.")
+
     progress_bar = TQDMProgressBar(refresh_rate=20)
 
     trainer = Trainer(

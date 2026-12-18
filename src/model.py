@@ -27,15 +27,10 @@ from src.losses import (
     loss_fn,
 )
 from src.teacher_prompts import build_teacher_prompt_controller
+from src.teachers import TEACHERS
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# ---------------------------------------------------------------------------
-# DFN5B teacher loader
-# ---------------------------------------------------------------------------
-DFN5B_MODEL = "ViT-H-14-quickgelu"
-DFN5B_PRETRAINED = "dfn5b"
-DFN5B_OUTPUT_DIM = 1024
 TEACHER_CACHE_FORMAT_VERSION = 6
 
 
@@ -85,10 +80,11 @@ def _retrieval_metrics(
 
 def _teacher_training_config(args):
     """Parameters that can change the prompt-tuned teacher targets."""
+    spec = TEACHERS[args.teacher]
     return {
-        "teacher_model": DFN5B_MODEL,
-        "teacher_pretrained": DFN5B_PRETRAINED,
-        "teacher_output_dim": DFN5B_OUTPUT_DIM,
+        "teacher_model": spec.model,
+        "teacher_pretrained": spec.pretrained,
+        "teacher_output_dim": spec.output_dim,
         "teacher_precision": "fp16",
         "teacher_n_ctx_visual": args.teacher_n_ctx_visual,
         "teacher_prompt_depth": args.teacher_prompt_depth,
@@ -157,7 +153,8 @@ def _image_text_kd_active(args):
 
 def _persistent_teacher_cache_available(args):
     return (
-        bool(args.teacher_cache_path)
+        args.teacher_pretrain_epochs > 0
+        and bool(args.teacher_cache_path)
         and not args.rebuild_teacher_cache
         and Path(args.teacher_cache_path).is_file()
     )
@@ -198,7 +195,7 @@ def _load_teacher(args):
     if _persistent_teacher_cache_available(args):
         print(
             "[Teacher Cache] persistent cache found; "
-            "skipping DFN5B loading."
+            f"skipping {args.teacher} loading."
         )
         return None
 
@@ -209,17 +206,36 @@ def _load_teacher(args):
     ):
         return None
 
-    print(f"[Teacher] Loading {DFN5B_MODEL} in FP16...")
-    teacher = open_clip.create_model(
-        DFN5B_MODEL,
-        pretrained=DFN5B_PRETRAINED,
-        precision="fp16",
-        device=device,
+    spec = TEACHERS[args.teacher]
+    print(
+        f"[Teacher] Loading {spec.model} ({spec.pretrained}) in FP16, "
+        f"output_dim={spec.output_dim}"
     )
+    if args.teacher == "openai_b32":
+        # Use the same verified OpenAI checkpoint file as the default student.
+        # OpenCLIP builds an independent model compatible with teacher prompts.
+        teacher = open_clip.load_openai_model(
+            clip.download_model("ViT-B/32"), precision="fp16", device=device
+        )
+    else:
+        cfg = open_clip.get_pretrained_cfg(spec.model, spec.pretrained)
+        if not cfg:
+            raise ValueError(f"Missing OpenCLIP pretrained config for {args.teacher}")
+        teacher = open_clip.create_model(
+            spec.model,
+            pretrained=spec.pretrained,
+            force_quick_gelu=bool(cfg.get("quick_gelu", False)),
+            precision="fp16",
+            device=device,
+        )
+    if teacher.visual.output_dim != spec.output_dim:
+        raise ValueError(
+            f"{args.teacher} has output_dim={teacher.visual.output_dim}, "
+            f"expected {spec.output_dim}."
+        )
     teacher.eval().requires_grad_(False)
     if args.teacher_pretrain_epochs > 0 or _image_text_kd_active(args):
-        teacher.text_tokenizer = open_clip.get_tokenizer(DFN5B_MODEL)
-    teacher.output_dim = DFN5B_OUTPUT_DIM
+        teacher.text_tokenizer = open_clip.get_tokenizer(spec.model)
     return teacher
 
 
@@ -430,7 +446,7 @@ class CustomCLIP(nn.Module):
         cache_size_mb = cache_path.stat().st_size / 1024**2
         print(
             f"[Teacher Cache] loaded {cache_path} ({cache_size_mb:.1f} MB); "
-            "skipped DFN5B encoding and teacher pretraining."
+            f"skipped {self.cfg.teacher} encoding and teacher pretraining."
         )
 
     def _encode_teacher_image(self, images, modality):
@@ -659,7 +675,7 @@ class CustomCLIP(nn.Module):
         )
         output = torch.empty(
             len(paths),
-            DFN5B_OUTPUT_DIM,
+            self._teacher.visual.output_dim,
             dtype=torch.float16,
         )
         offset = 0
@@ -733,7 +749,7 @@ class CustomCLIP(nn.Module):
         )
         cache_size_mb = (
             image_count
-            * DFN5B_OUTPUT_DIM
+            * self._teacher.visual.output_dim
             * torch.tensor([], dtype=torch.float16).element_size()
             / 1024**2
         )
@@ -786,9 +802,8 @@ class CustomCLIP(nn.Module):
             torch.cuda.empty_cache()
 
         print(
-            "[Teacher Cache] materialized tuned seen-image features; "
-            f"images={image_count:,}, memory={cache_size_mb:.1f} MB. "
-            "DFN5B released."
+            f"[Teacher Cache] materialized {image_count:,} seen-image features "
+            f"({cache_size_mb:.1f} MB). Released {self.cfg.teacher}."
         )
 
     def train(self, mode=True):

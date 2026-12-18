@@ -12,6 +12,7 @@ import torch
 from torch.nn import functional as F
 
 from src.losses import batch_hard_teacher_triplet_loss
+from src.teachers import TEACHERS
 
 
 def reference_loss(sketch, photo, labels, margin):
@@ -67,12 +68,12 @@ class TeacherTripletTests(unittest.TestCase):
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                      and node.name in {"_teacher_training_config", "default_teacher_cache_path"}]
         namespace = dict(hashlib=hashlib, json=json, os=os, Path=Path,
-                         DFN5B_MODEL="ViT-H-14-quickgelu", DFN5B_PRETRAINED="dfn5b",
-                         DFN5B_OUTPUT_DIM=1024, TEACHER_CACHE_FORMAT_VERSION=6)
+                         TEACHERS=TEACHERS, TEACHER_CACHE_FORMAT_VERSION=6)
         exec(compile(ast.Module(body=functions, type_ignores=[]), str(source), "exec"), namespace)
         fields = {node.attr: 1 for node in ast.walk(functions[0])
                   if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
                   and node.value.id == "args"}
+        fields["teacher"] = "dfn5b_h14"
         args = SimpleNamespace(**fields, dataset="sketchy_1", root="dataset",
                                teacher_cache_dir="cache")
         dataset = SimpleNamespace(max_size=224, all_categories=["cat"],
