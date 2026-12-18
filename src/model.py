@@ -8,10 +8,6 @@ import torch.nn as nn
 import pytorch_lightning as pl
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
-from torchmetrics.functional.retrieval import (
-    retrieval_average_precision,
-    retrieval_precision,
-)
 import open_clip
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
@@ -26,6 +22,8 @@ from src.losses import (
     batch_hard_teacher_triplet_loss,
     loss_fn,
 )
+from src.visual_prompts import IndependentVisualPromptLearner
+from src.retrieval import _retrieval_metrics
 from src.teacher_prompts import build_teacher_prompt_controller
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -37,50 +35,6 @@ DFN5B_MODEL = "ViT-H-14-quickgelu"
 DFN5B_PRETRAINED = "dfn5b"
 DFN5B_OUTPUT_DIM = 1024
 TEACHER_CACHE_FORMAT_VERSION = 6
-
-
-def _retrieval_metrics(
-    query_features,
-    gallery_features,
-    query_labels,
-    gallery_labels,
-    dataset,
-):
-    query_labels = query_labels.cpu()
-    gallery_labels = gallery_labels.cpu()
-    ap = torch.zeros(len(query_features))
-    precision_at_k = torch.zeros(len(query_features))
-    if dataset == "sketchy_2":
-        map_k = 200
-        p_k = 200
-    else:
-        map_k = 0
-        p_k = 200 if dataset == "quickdraw" else 100
-
-    for index, query_feature in enumerate(query_features):
-        cosine = F.cosine_similarity(
-            query_feature.unsqueeze(0), gallery_features
-        ).cpu()
-        score = ((cosine + 1.0) * 0.5).clamp(
-            min=torch.finfo(cosine.dtype).eps,
-            max=1.0,
-        )
-        target = gallery_labels.eq(query_labels[index])
-        if map_k:
-            ap[index] = retrieval_average_precision(
-                score,
-                target,
-                top_k=min(map_k, len(gallery_features)),
-            )
-        else:
-            ap[index] = retrieval_average_precision(score, target)
-        precision_at_k[index] = retrieval_precision(
-            score,
-            target,
-            top_k=p_k,
-        )
-
-    return ap.mean(), precision_at_k.mean(), map_k, p_k
 
 
 def _teacher_training_config(args):
@@ -225,41 +179,6 @@ def _load_teacher(args):
 
 def freeze_clip(clip_model):
     clip_model.requires_grad_(False)
-
-
-def _random_parameter(rows, width, seed):
-    if rows == 0:
-        return None
-    generator = torch.Generator(device="cpu").manual_seed(seed)
-    parameter = torch.empty(rows, width)
-    nn.init.normal_(parameter, std=0.02, generator=generator)
-    return nn.Parameter(parameter)
-
-
-class IndependentVisualPromptLearner(nn.Module):
-    def __init__(
-        self,
-        n_ctx_visual,
-        visual_width,
-        seed,
-        prompt_depth,
-    ):
-        super().__init__()
-        self.ctx = _random_parameter(n_ctx_visual, visual_width, seed)
-        self.compound_prompts = nn.ParameterList(
-            [
-                _random_parameter(
-                    n_ctx_visual,
-                    visual_width,
-                    seed + layer_index,
-                )
-                for layer_index in range(1, prompt_depth)
-                if n_ctx_visual > 0
-            ]
-        )
-
-    def forward(self):
-        return self.ctx, list(self.compound_prompts)
 
 
 class CustomCLIP(nn.Module):
