@@ -1,4 +1,4 @@
-"""Student supervision from the seen class of each sketch-photo pair."""
+"""Student supervision from sketch-photo pairs and seen class labels."""
 
 import torch
 from torch.nn import functional as F
@@ -10,15 +10,14 @@ def cosine_logits(queries, candidates, temperature):
     return (queries @ candidates.t()) / temperature
 
 
-def multi_positive_loss(sketch, photo, labels, temperature=0.07):
-    """Average log losses for matching photos, then average over sketches."""
+def one_hot_pair_loss(sketch, photo, temperature=0.07):
+    """Use only the paired photo at the same batch index for each sketch."""
     logits = cosine_logits(sketch, photo, temperature)
-    log_probs = F.log_softmax(logits, dim=-1)
-    # Each sketch is paired with a same-class photo, so the diagonal always
-    # contributes and each row has at least one positive.
-    positive = labels[:, None].eq(labels[None, :])
-    per_sketch = -(log_probs * positive).sum(dim=1) / positive.sum(dim=1)
-    return per_sketch.mean()
+    if logits.size(0) != logits.size(1):
+        raise ValueError("Expected one photo per sketch in batch order.")
+    # Class indices for CE encode the diagonal one-hot target without a dense mask.
+    targets = torch.arange(logits.size(0), device=logits.device)
+    return F.cross_entropy(logits, targets)
 
 
 def loss_fn(args, features):
@@ -26,7 +25,7 @@ def loss_fn(args, features):
     labels = labels.to(device=photo.device, dtype=torch.long)
     domain = modality = torch.zeros((), device=photo.device)
     if args.lambda_domain > 0:
-        domain = multi_positive_loss(sketch, photo, labels, args.kd_temperature)
+        domain = one_hot_pair_loss(sketch, photo, args.kd_temperature)
     if args.lambda_modality > 0:
         photo_logits = cosine_logits(photo, photo_text, args.photo_text_kd_temperature)
         sketch_logits = cosine_logits(sketch, sketch_text, args.sketch_text_kd_temperature)

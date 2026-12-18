@@ -4,7 +4,7 @@ import unittest
 import torch
 from torch.nn import functional as F
 
-from src.losses import loss_fn, multi_positive_loss
+from src.losses import loss_fn, one_hot_pair_loss
 
 
 class HardLabelTests(unittest.TestCase):
@@ -19,31 +19,41 @@ class HardLabelTests(unittest.TestCase):
             sketch_text_kd_temperature=.02, photo_text_kd_temperature=.15,
         )
 
-    def test_two_cats_one_dog(self):
+    def test_one_hot_values_and_gradients(self):
         sk, ph = self.sk.requires_grad_(), self.ph.requires_grad_()
-        logits = F.cosine_similarity(sk[:, None], ph[None], dim=-1) / .07
-        nll = torch.logsumexp(logits, dim=1, keepdim=True) - logits
-        expected = (nll[0, :2].mean() + nll[1, :2].mean() + nll[2, 2]) / 3
-        loss = multi_positive_loss(sk, ph, self.y)
+        logits = F.cosine_similarity(sk[:, None], ph[None], dim=-1) / .13
+        expected = -(torch.eye(3) * logits.log_softmax(dim=1)).sum(dim=1).mean()
+        loss = one_hot_pair_loss(sk, ph, temperature=.13)
         torch.testing.assert_close(loss, expected)
-        torch.testing.assert_close(loss, multi_positive_loss(sk, ph[[1, 0, 2]], self.y))
         for a, b in zip(torch.autograd.grad(loss, (sk, ph)),
                         torch.autograd.grad(expected, (sk, ph))):
             torch.testing.assert_close(a, b)
             self.assertGreater(a.norm().item(), 0)
 
-    def test_unique_and_single_class(self):
+    def test_swapping_two_same_class_photos_changes_the_target_match(self):
+        self.cfg.lambda_modality = 0
+        sk = torch.eye(3)
+        _, aligned = loss_fn(self.cfg, (sk, sk, None, None, self.y))
+        _, swapped = loss_fn(self.cfg, (sk[[1, 0, 2]], sk, None, None, self.y))
+        # The first two samples are cats. Both lose 1 / temperature in target score.
+        delta = swapped['domain_ce'] - aligned['domain_ce']
+        self.assertAlmostEqual(delta.item(), 2 / (3 * self.cfg.kd_temperature), places=5)
+
+    def test_one_class_still_has_only_diagonal_positives(self):
+        self.cfg.lambda_modality = 0
+        batch = (self.ph, self.sk, None, None, torch.zeros_like(self.y))
+        _, parts = loss_fn(self.cfg, batch)
         logits = F.cosine_similarity(self.sk[:, None], self.ph[None], dim=-1) / .07
-        y = torch.arange(3)
-        torch.testing.assert_close(multi_positive_loss(self.sk, self.ph, y),
-                                   F.cross_entropy(logits, y))
-        torch.testing.assert_close(multi_positive_loss(self.sk, self.ph, y * 0),
-                                   -logits.log_softmax(dim=1).mean())
+        torch.testing.assert_close(parts['domain_ce'], -logits.log_softmax(1).diag().mean())
+
+    def test_reject_unpaired_batches(self):
+        with self.assertRaisesRegex(ValueError, 'one photo per sketch'):
+            one_hot_pair_loss(self.sk[:2], self.ph)
 
     def test_combined_loss_with_all_seen_classes_and_separate_temperatures(self):
         photo, sketch = self.ph.requires_grad_(), self.sk.requires_grad_()
         total, parts = loss_fn(self.cfg, (photo, sketch, self.st, self.pt, self.y))
-        domain = multi_positive_loss(sketch, photo, self.y)
+        domain = one_hot_pair_loss(sketch, photo)
         photo_scores = F.cosine_similarity(photo[:, None], self.pt[None], dim=-1)
         sketch_scores = F.cosine_similarity(sketch[:, None], self.st[None], dim=-1)
         ce_photo = F.cross_entropy(photo_scores / .15, self.y)
@@ -61,7 +71,7 @@ class HardLabelTests(unittest.TestCase):
         self.cfg.lambda_modality = 0
         total, parts = loss_fn(self.cfg, (self.ph, self.sk, None, None, self.y))
         self.assertEqual(parts['modality_ce'].item(), 0)
-        torch.testing.assert_close(total, 3 * multi_positive_loss(self.sk, self.ph, self.y))
+        torch.testing.assert_close(total, 3 * one_hot_pair_loss(self.sk, self.ph))
 
     def test_modality_only(self):
         self.cfg.lambda_domain = 0

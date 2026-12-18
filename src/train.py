@@ -167,7 +167,7 @@ if __name__ == "__main__":
         "--lambda_domain",
         type=float,
         default=3.0,
-        help="Weight for sketch-to-photo multi-positive cross-entropy.",
+        help="Weight for sketch-to-photo one-hot cross-entropy (paired photo only).",
     )
     parser.add_argument(
         "--kd_temperature",

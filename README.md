@@ -1,7 +1,7 @@
-# KD-SBIR with ground-truth supervision
+# KD-SBIR with one-hot sketch-to-photo targets
 
-`experiment/student-hard-label` starts from `main` at `741ea27`. Training uses
-only the class of each sketch and its randomly sampled same-class photo.
+`experiment/student-onehot` branches from `experiment/student-hard-label`
+at `e85371c`. Each sketch keeps its randomly sampled same-class photo.
 No teacher weights, teacher feature cache, triplet loss or KL loss are used.
 Both CLIP encoders stay frozen. Only the independent sketch and photo deep
 visual prompts receive gradients.
@@ -9,11 +9,13 @@ visual prompts receive gradients.
 ## Loss
 
 For each sketch, softmax runs over **every photo in the batch** using cosine
-similarity divided by `--kd_temperature`. The positive mask is 1 for every
-same-class photo. Average the negative log probabilities over those photos,
-then average across sketches. For a cat sketch and `[cat A, cat B, dog]`, the
-mask is `[1, 1, 0]` and the loss is `-(log p_A + log p_B) / 2`. The dog still
-contributes to the denominator. There is no photo-to-sketch term.
+similarity divided by `--kd_temperature`. Only the paired photo in the same
+batch position is positive. All other positions are negatives, including
+other photos of the same class. Given `[cat A, cat B, dog]`, the first cat
+sketch targets `[1, 0, 0]` and the second targets `[0, 1, 0]`. For a batch of
+64 pairs the target indices are `0..63`. The loss is the mean of `-log p(i|i)`
+across sketch rows. There is no photo-to-sketch term. The sampler and
+class-based retrieval evaluation are unchanged.
 
 Both image-text terms use cross-entropy over all seen classes with separate
 frozen text templates `a photo of a {class}.` and `a sketch of a {class}.`.
@@ -36,8 +38,8 @@ For an existing checkout, run the first cell from your notebook.
 ```python
 %cd /content/KD-SBIR
 !git fetch origin
-!git switch experiment/student-hard-label
-!git pull --ff-only origin experiment/student-hard-label
+!git switch experiment/student-onehot
+!git pull --ff-only origin experiment/student-onehot
 %pip install -q -r requirements.txt
 ```
 
@@ -54,12 +56,12 @@ root for `sketchy_1`, `sketchy_2`, `tuberlin` or `quickdraw`.
     --kd_temperature 0.07 --photo_text_kd_temperature 0.15 \
     --sketch_text_kd_temperature 0.02 \
     --lr 0.11 --momentum 0.95 --weight_decay 1e-4 --seed 42 \
-    --exp_name hard_label_sketchy_2 --progress
+    --exp_name onehot_sketchy_2 --progress
 ```
 
 Validation runs on unseen classes each epoch. Find the best P@K checkpoint
-and `last.ckpt` under `saved_models/hard_label_sketchy_2/`. The TensorBoard
-logs are in `tb_logs/hard_label_sketchy_2/`.
+and `last.ckpt` under `saved_models/onehot_sketchy_2/`. The TensorBoard
+logs are in `tb_logs/onehot_sketchy_2/`.
 
 ## CPU tests
 
