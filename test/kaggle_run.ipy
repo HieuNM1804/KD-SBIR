@@ -1,0 +1,13 @@
+# One Kaggle cell after kaggle_offline.py. Remove keys or splits for a subset.
+%cd /kaggle/working/KD-SBIR-raw-teacher-retrieval
+import subprocess
+import sys
+
+subprocess.run([
+    sys.executable, "-u", "-m", "src.infer_teachers",
+    "--models-dir", "models", "--device", "cuda",
+    "--teachers", "dfn5b_h14", "dfn2b_l14", "laion_h14", "metaclip_l14", "openai_l14",
+    "--datasets", "sketchy_1", "sketchy_2", "tuberlin", "quickdraw",
+    "--batch-size", "32", "--workers", "4",
+    "--output-dir", "/kaggle/working/teacher_results",
+], check=True)
