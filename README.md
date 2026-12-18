@@ -1,90 +1,68 @@
-# KD-SBIR: Teacher Visual Prompts, Student Visual-Only Prompts
+# KD-SBIR with ground-truth supervision
 
-## One-way teacher triplet with symmetric student KD
+`experiment/student-hard-label` starts from `main` at `741ea27`. Training uses
+only the class of each sketch and its randomly sampled same-class photo.
+No teacher weights, teacher feature cache, triplet loss or KL loss are used.
+Both CLIP encoders stay frozen. Only the independent sketch and photo deep
+visual prompts receive gradients.
 
-Branch: `experiment/teacher-triplet-sketch-photo-symmetric-kd`, based directly on
-`040515e0bba195f7301d1bc8552c33a3eb6cc495` (one-way teacher triplet).
+## Loss
 
-Teacher pretraining keeps sketch anchors with batch-hard same-class positive
-photos and different-class negative photos. Its triplet loss has no photo-anchor
-term and no factor of one half.
+For each sketch, softmax runs over **every photo in the batch** using cosine
+similarity divided by `--kd_temperature`. The positive mask is 1 for every
+same-class photo. Average the negative log probabilities over those photos,
+then average across sketches. For a cat sketch and `[cat A, cat B, dog]`, the
+mask is `[1, 1, 0]` and the loss is `-(log p_A + log p_B) / 2`. The dog still
+contributes to the denominator. There is no photo-to-sketch term.
 
-Each student KD term (domain, photo-text, sketch-text) uses
-`0.5 * (KL(teacher || student) + KL(student || teacher))`.
-Both KL terms update only the student. Domain distributions remain sketch queries
-over photo candidates; the reverse KL does not transpose the retrieval matrix.
-The text losses retain main's symmetric formulation over class candidates.
-Temperatures and outer objective weights remain unchanged:
-`lambda_domain * domain + lambda_modality * (photo_text + sketch_text)`.
+Both image-text terms use cross-entropy over all seen classes with separate
+frozen text templates `a photo of a {class}.` and `a sketch of a {class}.`.
+Each uses its own temperature. Both fall back to `--image_text_kd_temperature`
+(0.1). The `kd` options retain the names used by `main`.
 
-Teacher architecture, pretraining, cache metadata, and optimizer settings match
-the base. Existing caches from `experiment/teacher-triplet-sketch-photo` (including
-the forward-KL student branch) can be reused. Main's two-way teacher caches remain
-incompatible because `teacher_triplet_direction` differs.
-
-Run the focused CPU checks with:
-
-```bash
-python -m unittest discover -s tests -p "test_*.py" -v
+```text
+loss = lambda_domain * sketch_to_photo
+     + lambda_modality * (photo_to_text + sketch_to_text)
 ```
 
-This branch keeps the DFN5B teacher visual-prompt pretraining pipeline from
-`experiment/teacher-visual-prompt-tuning`. The teacher has separate photo and
-sketch deep visual prompts, learns only from retrieval triplet loss, and is
-validated on the unseen retrieval split after each pretraining epoch.
+The defaults from `main` include `--lambda_domain 3 --lambda_modality 0`.
+The following Colab example explicitly enables both losses and selects a
+separate experiment name to keep checkpoints distinct from other branches.
 
-The student CLIP backbone is fully frozen. Its only trainable parameters are
-independent photo and sketch deep visual prompts. The student text encoder has
-no learnable prompt tokens and remains fully frozen. Image-text distillation
-uses fixed CLIP features from these modality-specific templates:
+## Colab with a GPU
 
-- `a photo of a {class}.`
-- `a sketch of a {class}.`
+For an existing checkout, run the first cell from your notebook.
 
-The student objectives are sketch-photo relational KD, photo-text KD, and
-sketch-text KD. Setting an objective weight to zero disables that objective.
+```python
+%cd /content/KD-SBIR
+!git fetch origin
+!git switch experiment/student-hard-label
+!git pull --ff-only origin experiment/student-hard-label
+%pip install -q -r requirements.txt
+```
 
-```bash
+Use a root with `sketch/` and `photo/` subdirectories. Choose the corresponding
+root for `sketchy_1`, `sketchy_2`, `tuberlin` or `quickdraw`.
+
+```python
 !python -m src.train \
-    --root /kaggle/input/datasets/b20dccn616nguynhutun/sketchy/Sketchy \
-    --dataset sketchy_1 \
-    --epochs 7 \
-    --workers 8 \
-    --batch_size 64 \
-    --test_batch_size 1024 \
-    --n_ctx_visual 3 \
-    --prompt_depth 12 \
-    --lambda_domain 1.0 \
-    --lambda_modality 1.0 \
-    --photo_text_kd_temperature 0.2 \
+    --root /content/sketchy/Sketchy --dataset sketchy_2 \
+    --backbone ViT-B/32 --epochs 5 --workers 4 \
+    --batch_size 64 --test_batch_size 1024 \
+    --n_ctx_visual 3 --prompt_depth 12 \
+    --lambda_domain 2 --lambda_modality 2 \
+    --kd_temperature 0.07 --photo_text_kd_temperature 0.15 \
     --sketch_text_kd_temperature 0.02 \
-    --lr 1e-3 \
-    --momentum 0.94 \
-    --weight_decay 1e-3 \
-    --teacher_pretrain_epochs 4 \
-    --teacher_pretrain_batch_size 64 \
-    --teacher_n_ctx_visual 3 \
-    --teacher_prompt_depth 12 \
-    --teacher_prompt_std 0.02 \
-    --teacher_prompt_lr 3e-5 \
-    --teacher_prompt_seed 42 \
-    --teacher_momentum 0.9 \
-    --teacher_weight_decay 1e-3 \
-    --lambda_teacher_retrieval 1.5 \
-    --teacher_triplet_margin 0.2 \
-    --seed 42 \
-    --exp_name teacher_visual_student_visual_only \
-    --progress
+    --lr 0.11 --momentum 0.95 --weight_decay 1e-4 --seed 42 \
+    --exp_name hard_label_sketchy_2 --progress
 ```
 
-Teacher caches are named from the dataset and complete teacher configuration.
-Changing only student prompts, losses, or optimizer settings reuses a compatible
-teacher cache. Use `--rebuild_teacher_cache` only when intentionally replacing
-that cache.
+Validation runs on unseen classes each epoch. Find the best P@K checkpoint
+and `last.ckpt` under `saved_models/hard_label_sketchy_2/`. The TensorBoard
+logs are in `tb_logs/hard_label_sketchy_2/`.
 
-Teacher prompt pretraining keeps the epoch with the highest unseen P@K, restores
-that prompt state, and materializes the distillation cache from it. Student
-checkpoints are also ranked by unseen P@K instead of mAP. Ties keep the earlier
-teacher epoch. Neither state cloning nor checkpoint serialization consumes RNG.
-Because unseen labels determine both selections, this setting has test-set
-model-selection leakage and is not a strict inductive ZS-SBIR protocol.
+## CPU tests
+
+```bash
+python -m unittest discover -s tests -v
+```

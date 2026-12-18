@@ -16,7 +16,7 @@ from pytorch_lightning.loggers import TensorBoardLogger
 
 from src.dataset import TrainDataset, ValidDataset, WorkerInvariantSampler
 from src.data_config import UNSEEN_CLASSES
-from src.model import ZS_SBIR, default_teacher_cache_path
+from src.model import ZS_SBIR
 
 
 def seed_everything(seed):
@@ -61,7 +61,7 @@ def get_loaders(args):
         batch_size=args.batch_size,
         shuffle=False,
         sampler=WorkerInvariantSampler(train_dataset, args.seed),
-        drop_last=True,  # RKD requires complete batches with at least two samples.
+        drop_last=True,
         generator=torch.Generator().manual_seed(args.seed),
         **loader_kwargs,
     )
@@ -164,124 +164,10 @@ if __name__ == "__main__":
         help="Disable the tqdm progress bar.",
     )
     parser.add_argument(
-        "--teacher_n_ctx_visual",
-        type=int,
-        default=3,
-        help="Number of independent visual prompt tokens per teacher modality.",
-    )
-    parser.add_argument(
-        "--teacher_prompt_depth",
-        type=int,
-        default=12,
-        help="Number of initial teacher visual blocks receiving prompts; -1 uses all.",
-    )
-    parser.add_argument(
-        "--teacher_prompt_std",
-        type=float,
-        default=0.02,
-        help="Standard deviation for teacher visual prompt initialization.",
-    )
-    parser.add_argument(
-        "--teacher_prompt_lr",
-        type=float,
-        default=2e-5,
-        help="SGD learning rate for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_prompt_seed",
-        type=int,
-        default=None,
-        help="Teacher-prompt initialization seed; defaults to --seed.",
-    )
-    parser.add_argument(
-        "--teacher_prompt_gradient_checkpointing",
-        action="store_true",
-        default=True,
-        help="Recompute teacher forwards during backward to reduce memory.",
-    )
-    parser.add_argument(
-        "--no_teacher_prompt_gradient_checkpointing",
-        action="store_false",
-        dest="teacher_prompt_gradient_checkpointing",
-        help="Disable teacher prompt gradient checkpointing.",
-    )
-    parser.add_argument(
-        "--teacher_momentum",
-        type=float,
-        default=0.9,
-        help="SGD momentum for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_weight_decay",
-        "--weight_decay_teacher",
-        dest="teacher_weight_decay",
-        type=float,
-        default=1e-3,
-        help="SGD weight decay for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_pretrain_epochs",
-        type=int,
-        default=0,
-        help=(
-            "Pretrain teacher visual prompts for this many epochs, freeze them, "
-            "materialize tuned features before student training. Set 0 to "
-            "use the original frozen DFN5B teacher."
-        ),
-    )
-    parser.add_argument(
-        "--teacher_pretrain_batch_size",
-        type=int,
-        default=64,
-        help="Image batch size used during teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_scheduler_step_size",
-        type=int,
-        default=5,
-        help="StepLR step size for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_scheduler_gamma",
-        type=float,
-        default=0.1,
-        help="StepLR decay factor for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_cache_path",
-        type=str,
-        default="",
-        help=(
-            "Optional .pt file for persistent prompt-tuned teacher features and "
-            "text targets. Existing compatible files skip DFN5B entirely."
-        ),
-    )
-    parser.add_argument(
-        "--teacher_cache_dir",
-        type=str,
-        default="",
-        help=(
-            "Directory for automatically named teacher caches. Defaults to "
-            "/kaggle/working/teacher_cache on Kaggle and teacher_cache elsewhere."
-        ),
-    )
-    parser.add_argument(
-        "--rebuild_teacher_cache",
-        action="store_true",
-        help="Ignore and overwrite an existing persistent teacher cache.",
-    )
-    parser.add_argument(
-        "--lambda_teacher_retrieval",
-        type=float,
-        default=1.5,
-        help="Weight for the teacher prompt retrieval loss.",
-    )
-    parser.add_argument("--teacher_triplet_margin", type=float, default=0.2)
-    parser.add_argument(
         "--lambda_domain",
         type=float,
         default=3.0,
-        help="Weight for sketch-photo domain distillation.",
+        help="Weight for sketch-to-photo multi-positive cross-entropy.",
     )
     parser.add_argument(
         "--kd_temperature",
@@ -295,26 +181,26 @@ if __name__ == "__main__":
         default=0.0,
         help=(
             "Shared weight for the sum of photo-text and sketch-text "
-            "modality distillation losses."
+            "class cross-entropy losses."
         ),
     )
     parser.add_argument(
         "--image_text_kd_temperature",
         type=float,
         default=0.1,
-        help="Shared fallback temperature for photo-text and sketch-text KD.",
+        help="Shared fallback temperature for photo-text and sketch-text classification.",
     )
     parser.add_argument(
         "--photo_text_kd_temperature",
         type=float,
         default=None,
-        help="Photo-text KD temperature; defaults to the shared temperature.",
+        help="Photo-text temperature, defaults to the shared temperature.",
     )
     parser.add_argument(
         "--sketch_text_kd_temperature",
         type=float,
         default=None,
-        help="Sketch-text KD temperature; defaults to the shared temperature.",
+        help="Sketch-text temperature, defaults to the shared temperature.",
     )
     parser.add_argument(
         "--exp_name",
@@ -323,8 +209,6 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
-    if args.teacher_prompt_seed is None:
-        args.teacher_prompt_seed = args.seed
     if args.photo_text_kd_temperature is None:
         args.photo_text_kd_temperature = args.image_text_kd_temperature
     if args.sketch_text_kd_temperature is None:
@@ -337,32 +221,14 @@ if __name__ == "__main__":
         parser.error("--momentum must be non-negative.")
     if args.weight_decay < 0:
         parser.error("--weight_decay must be non-negative.")
-    if args.teacher_n_ctx_visual < 1 and args.teacher_pretrain_epochs > 0:
-        parser.error(
-            "--teacher_n_ctx_visual must be at least 1 when teacher prompts train."
-        )
-    if args.teacher_prompt_depth == 0 or args.teacher_prompt_depth < -1:
-        parser.error("--teacher_prompt_depth must be -1 or greater than 0.")
-    if args.teacher_prompt_std <= 0:
-        parser.error("--teacher_prompt_std must be greater than 0.")
-    if args.teacher_prompt_lr <= 0:
-        parser.error("--teacher_prompt_lr must be greater than 0.")
-    if args.teacher_momentum < 0:
-        parser.error("--teacher_momentum must be non-negative.")
-    if args.teacher_weight_decay < 0:
-        parser.error("--teacher_weight_decay must be non-negative.")
-    if args.teacher_pretrain_epochs < 0:
-        parser.error("--teacher_pretrain_epochs must be non-negative.")
-    if args.teacher_pretrain_batch_size < 2:
-        parser.error("--teacher_pretrain_batch_size must be at least 2.")
-    if args.teacher_scheduler_step_size < 1:
-        parser.error("--teacher_scheduler_step_size must be at least 1.")
-    if args.teacher_scheduler_gamma <= 0:
-        parser.error("--teacher_scheduler_gamma must be greater than 0.")
     if args.lambda_domain < 0:
         parser.error("--lambda_domain must be non-negative.")
     if args.lambda_modality < 0:
         parser.error("--lambda_modality must be non-negative.")
+    if args.lambda_domain == 0 and args.lambda_modality == 0:
+        parser.error("Enable at least one of --lambda_domain or --lambda_modality.")
+    if args.kd_temperature <= 0:
+        parser.error("--kd_temperature must be greater than 0.")
     if args.image_text_kd_temperature <= 0:
         parser.error("--image_text_kd_temperature must be greater than 0.")
     if args.photo_text_kd_temperature <= 0:
@@ -381,30 +247,6 @@ if __name__ == "__main__":
     )
 
     train_loader, val_sketch_loader, val_photo_loader = get_loaders(args)
-    if not args.teacher_cache_path and args.teacher_pretrain_epochs > 0:
-        args.teacher_cache_path = default_teacher_cache_path(
-            args,
-            train_loader.dataset,
-        )
-        print(f"[Teacher Cache] automatic path: {args.teacher_cache_path}")
-
-    cache_exists = bool(args.teacher_cache_path) and os.path.isfile(
-        args.teacher_cache_path
-    )
-    if (
-        args.teacher_cache_path
-        and (args.rebuild_teacher_cache or not cache_exists)
-        and args.teacher_pretrain_epochs == 0
-    ):
-        parser.error(
-            "Creating a persistent teacher cache requires "
-            "--teacher_pretrain_epochs greater than 0."
-        )
-    if args.rebuild_teacher_cache and not args.teacher_cache_path:
-        parser.error(
-            "--rebuild_teacher_cache requires --teacher_cache_path or "
-            "--teacher_pretrain_epochs greater than 0."
-        )
     progress_bar = TQDMProgressBar(refresh_rate=20)
 
     trainer = Trainer(
@@ -425,14 +267,5 @@ if __name__ == "__main__":
         print(f"Resuming training from {args.ckpt_path}")
         ckpt = torch.load(args.ckpt_path, map_location="cpu")
         model.load_state_dict(ckpt["state_dict"], strict=False)
-
-    model.cache_teacher_features(
-        train_loader.dataset,
-        val_sketch_loader,
-        val_photo_loader,
-        batch_size=args.teacher_pretrain_batch_size,
-        workers=args.workers,
-        show_progress=args.progress,
-    )
 
     trainer.fit(model, train_loader, [val_sketch_loader, val_photo_loader])

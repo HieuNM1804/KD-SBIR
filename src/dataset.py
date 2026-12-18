@@ -59,10 +59,6 @@ class TrainDataset(torch.utils.data.Dataset):
         }
         self.all_sketches_path = []
         self.all_photos_path = {}
-        self.all_photo_paths = []
-        self.photo_path_to_index = {}
-        self.teacher_sketch_features = None
-        self.teacher_photo_features = None
 
         for category in self.all_categories:
             sketch_paths = sorted(
@@ -73,17 +69,6 @@ class TrainDataset(torch.utils.data.Dataset):
             )
             self.all_sketches_path.extend(sketch_paths)
             self.all_photos_path[category] = photo_paths
-            for path in photo_paths:
-                self.photo_path_to_index[path] = len(self.all_photo_paths)
-                self.all_photo_paths.append(path)
-
-    def set_teacher_features(self, sketch_features, photo_features):
-        if len(sketch_features) != len(self.all_sketches_path):
-            raise ValueError("Sketch feature cache has the wrong length.")
-        if len(photo_features) != len(self.all_photo_paths):
-            raise ValueError("Photo feature cache has the wrong length.")
-        self.teacher_sketch_features = sketch_features
-        self.teacher_photo_features = photo_features
 
     def __len__(self):
         return len(self.all_sketches_path)
@@ -107,37 +92,7 @@ class TrainDataset(torch.utils.data.Dataset):
         sk_tensor = self.normal_transform(sk_data)
         img_tensor = self.normal_transform(img_data)
 
-        if self.teacher_sketch_features is None:
-            teacher_sketch_feature = torch.empty(0)
-            teacher_photo_feature = torch.empty(0)
-        else:
-            teacher_sketch_feature = self.teacher_sketch_features[index]
-            teacher_photo_feature = self.teacher_photo_features[
-                self.photo_path_to_index[img_path]
-            ]
-
-        return (
-            img_tensor,
-            sk_tensor,
-            teacher_photo_feature,
-            teacher_sketch_feature,
-            self.category_to_label[category],
-        )
-
-
-class TeacherFeatureDataset(torch.utils.data.Dataset):
-    def __init__(self, paths, max_size):
-        self.paths = paths
-        self.max_size = max_size
-        self.transform = normal_transform(self.max_size)
-
-    def __len__(self):
-        return len(self.paths)
-
-    def __getitem__(self, index):
-        image = load_image(self.paths[index], self.max_size)
-        return self.transform(image)
-
+        return img_tensor, sk_tensor, self.category_to_label[category]
 
 class ValidDataset(torch.utils.data.Dataset):
     def __init__(self, args, mode="photo"):
