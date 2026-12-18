@@ -1,90 +1,43 @@
-# KD-SBIR: Teacher Visual Prompts, Student Visual-Only Prompts
+# Raw teacher retrieval on four unseen splits
 
-## One-way teacher triplet with symmetric student KD
+Run `python -m src.infer_teachers` for all 20 combinations. This entry point loads one original pretrained visual tower at a time, freezes it in eval mode and encodes sketches and photos with identical weights under PyTorch inference mode. There is no prompt, text encoding, training, student or distillation step. The inherited `src.train` command is the original KD experiment and is outside this workflow.
 
-Branch: `experiment/teacher-triplet-sketch-photo-symmetric-kd`, based directly on
-`040515e0bba195f7301d1bc8552c33a3eb6cc495` (one-way teacher triplet).
+| Teacher key | OpenCLIP model | Pretraining |
+|---|---|---|
+| dfn5b_h14 | ViT-H-14-quickgelu | dfn5b |
+| dfn2b_l14 | ViT-L-14 | dfn2b_s39b |
+| laion_h14 | ViT-H-14 | laion2b_s32b_b79k |
+| metaclip_l14 | ViT-L-14 | metaclip_fullcc |
+| openai_l14 | ViT-L-14 | openai |
 
-Teacher pretraining keeps sketch anchors with batch-hard same-class positive
-photos and different-class negative photos. Its triplet loss has no photo-anchor
-term and no factor of one half.
-
-Each student KD term (domain, photo-text, sketch-text) uses
-`0.5 * (KL(teacher || student) + KL(student || teacher))`.
-Both KL terms update only the student. Domain distributions remain sketch queries
-over photo candidates; the reverse KL does not transpose the retrieval matrix.
-The text losses retain main's symmetric formulation over class candidates.
-Temperatures and outer objective weights remain unchanged:
-`lambda_domain * domain + lambda_modality * (photo_text + sketch_text)`.
-
-Teacher architecture, pretraining, cache metadata, and optimizer settings match
-the base. Existing caches from `experiment/teacher-triplet-sketch-photo` (including
-the forward-KL student branch) can be reused. Main's two-way teacher caches remain
-incompatible because `teacher_triplet_direction` differs.
-
-Run the focused CPU checks with:
+Use Python 3.12 or 3.13 with matching torch and torchvision. Install `pip install open-clip-torch==3.2.0 torchmetrics "huggingface-hub<1" safetensors tqdm`. Without `--models-dir`, the program downloads pinned revisions from Hugging Face. With it, each file must be under `<models-dir>/<teacher key>/<filename>` as specified in `src/weights.py`. Both paths verify SHA-256. CUDA uses OpenCLIP FP16, CPU uses FP32.
 
 ```bash
-python -m unittest discover -s tests -p "test_*.py" -v
+python -m src.infer_teachers \
+  --sketchy_1-root /data/Sketchy --sketchy_2-root /data/Sketchy \
+  --tuberlin-root /data/tuberlin --quickdraw-root /data/quickdraw \
+  --output-dir teacher_results --batch-size 32 --workers 4
 ```
 
-This branch keeps the DFN5B teacher visual-prompt pretraining pipeline from
-`experiment/teacher-visual-prompt-tuning`. The teacher has separate photo and
-sketch deep visual prompts, learns only from retrieval triplet loss, and is
-validated on the unseen retrieval split after each pretraining epoch.
+To run a subset, append e.g. `--teachers dfn5b_h14 openai_l14 --datasets sketchy_2`. Each dataset root contains `sketch/<class>` and `photo/<class>`. All configured unseen class directories must contain images. Reduce batch size or workers to fit available memory.
 
-The student CLIP backbone is fully frozen. Its only trainable parameters are
-independent photo and sketch deep visual prompts. The student text encoder has
-no learnable prompt tokens and remains fully frozen. Image-text distillation
-uses fixed CLIP features from these modality-specific templates:
+## Evaluation
 
-- `a photo of a {class}.`
-- `a sketch of a {class}.`
+Use main's RGB resize to 224×224, CLIP normalization, unseen class lists, cosine similarity and torchmetrics calculations. Only unseen sketches query unseen photos. For each query the relevance label is category equality.
 
-The student objectives are sketch-photo relational KD, photo-text KD, and
-sketch-text KD. Setting an objective weight to zero disables that objective.
+| Split | Unseen classes | mAP | Precision |
+|---|---:|---|---|
+| sketchy_1 | 25 | all | 100 |
+| sketchy_2 | 21 | 200 | 200 |
+| tuberlin | 30 | all | 100 |
+| quickdraw | 30 | all | 200 |
 
-```bash
-!python -m src.train \
-    --root /kaggle/input/datasets/b20dccn616nguynhutun/sketchy/Sketchy \
-    --dataset sketchy_1 \
-    --epochs 7 \
-    --workers 8 \
-    --batch_size 64 \
-    --test_batch_size 1024 \
-    --n_ctx_visual 3 \
-    --prompt_depth 12 \
-    --lambda_domain 1.0 \
-    --lambda_modality 1.0 \
-    --photo_text_kd_temperature 0.2 \
-    --sketch_text_kd_temperature 0.02 \
-    --lr 1e-3 \
-    --momentum 0.94 \
-    --weight_decay 1e-3 \
-    --teacher_pretrain_epochs 4 \
-    --teacher_pretrain_batch_size 64 \
-    --teacher_n_ctx_visual 3 \
-    --teacher_prompt_depth 12 \
-    --teacher_prompt_std 0.02 \
-    --teacher_prompt_lr 3e-5 \
-    --teacher_prompt_seed 42 \
-    --teacher_momentum 0.9 \
-    --teacher_weight_decay 1e-3 \
-    --lambda_teacher_retrieval 1.5 \
-    --teacher_triplet_margin 0.2 \
-    --seed 42 \
-    --exp_name teacher_visual_student_visual_only \
-    --progress
-```
+Each completed combination updates `results.csv` and `results.json` in a new timestamped directory. The files contain fractions in [0, 1], cutoffs, sample counts, checkpoint SHA-256 and input root. The console shows percentages.
 
-Teacher caches are named from the dataset and complete teacher configuration.
-Changing only student prompts, losses, or optimizer settings reuses a compatible
-teacher cache. Use `--rebuild_teacher_cache` only when intentionally replacing
-that cache.
+## Kaggle
 
-Teacher prompt pretraining keeps the epoch with the highest unseen P@K, restores
-that prompt state, and materializes the distillation cache from it. Student
-checkpoints are also ranked by unseen P@K instead of mAP. Ties keep the earlier
-teacher epoch. Neither state cloning nor checkpoint serialization consumes RNG.
-Because unseen labels determine both selections, this setting has test-set
-model-selection leakage and is not a strict inductive ZS-SBIR protocol.
+1. Paste `test/kaggle_online.py` into an internet-enabled notebook. Save its outputs as a version. It packages the source, wheels and all five checkpoints.
+2. Attach that output and the three datasets to the offline GPU notebook. Paste `test/kaggle_offline.py` into one cell.
+3. Run `test/kaggle_run.ipy` in the next cell. The default roots are in `src/retrieval.py`. Override them if your mounts differ. Save the output directory printed at startup.
+
+Run `python -m unittest discover -s tests -v` for local tests without downloading checkpoints.
