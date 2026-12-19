@@ -17,7 +17,7 @@ from torch.nn import functional as F
 
 from src.agreement_cache import dataset_metadata, matching_files, read_features, _teacher_training_config
 from src.agreement_metrics import compare
-from src.agreement_report import save, heatmaps
+from src.agreement_report import save, heatmaps, jsd_summary
 from src.data_config import UNSEEN_CLASSES
 from src.dataset import TrainDataset, WorkerInvariantSampler
 from src.teacher_training import build_prompts, encode_classes, encode_images, load_backbone, train_teacher_epoch
@@ -39,6 +39,9 @@ def parse_args(argv=None):
     parser.add_argument("--output_dir", default="teacher_agreement")
     parser.add_argument("--batch_size", type=int, default=64, help="KD candidate count")
     parser.add_argument("--top_k", type=int, nargs="+", default=[1, 5, 10])
+    parser.add_argument("--shuffled_jsd", action="store_true",
+                        help="Also compute the exact expected JSD under uniform negative shuffling "
+                             "per query, keeping every same-class probability fixed")
     parser.add_argument("--kd_temperature", type=float, default=0.07)
     parser.add_argument("--photo_text_kd_temperature", type=float, default=0.15)
     parser.add_argument("--sketch_text_kd_temperature", type=float, default=0.02)
@@ -87,6 +90,21 @@ def batch_plan(data, batch_size, seed):
         raise ValueError("No full KD batches")
     indices = [(i, data.paired_photo_index(epoch, i)) for epoch, i in sampler]
     return torch.tensor(indices[:n], dtype=torch.long).reshape(-1, batch_size, 2)
+
+
+def positive_masks(data, plan):
+    """Match the original KD candidate order, including repeated photo slots."""
+    def labels(paths, indices):
+        ids = [data.category_to_label[os.path.basename(os.path.dirname(path))] for path in paths]
+        return torch.tensor(ids, dtype=torch.long)[indices]
+
+    sketch = labels(data.all_sketches_path, plan[:, :, 0])
+    photo = labels(data.all_photo_paths, plan[:, :, 1])
+    if not torch.equal(sketch, photo):
+        raise ValueError("Sketch and paired photo labels disagree in the KD plan")
+    same_class = sketch.unsqueeze(2) == photo.unsqueeze(1)
+    text = sketch.reshape(-1, 1) == torch.arange(len(data.all_categories))
+    return dict(sketch_photo=same_class.flatten(0, 1), sketch_text=text, photo_text=text)
 
 
 def train_features(cfg, data, device):
@@ -147,6 +165,7 @@ def main(argv=None):
     if len(data.all_categories) < max(2, max(args.top_k)):
         raise ValueError("Too few seen classes for the requested top-K values")
     plan = batch_plan(data, args.batch_size, args.seed)
+    masks = positive_masks(data, plan) if args.shuffled_jsd else {}
     common = dataset_metadata(args, data)
     configs = {key: argparse.Namespace(**vars(args), teacher=key) for key in args.teachers}
     expected = {key: {**common, **_teacher_training_config(cfg)} for key, cfg in configs.items()}
@@ -177,6 +196,12 @@ def main(argv=None):
                                    top_k="slot overlap / K, earlier position wins ties"),
                   hardware=torch.cuda.get_device_name(0) if device.type == "cuda" else "CPU",
                   torch_version=str(torch.__version__), teachers={}, comparisons=[])
+    if args.shuffled_jsd:
+        report["conventions"].update(
+            jsd_shuffled_bits="Exact expectation over uniform permutations of one teacher's "
+                              "negative slots per row. All same-class slots stay fixed.",
+            jsd_delta_bits="Expected shuffled JSD minus original JSD, in bits.",
+        )
     banks = {branch: {} for branch in BRANCHES}
     save(out, report)
     try:
@@ -202,13 +227,19 @@ def main(argv=None):
             for branch in BRANCHES:
                 for other in previous:
                     pair = {name: banks[branch][name] for name in (other, key)}
-                    result, = compare(pair, branch, args.top_k, device)
+                    result, = compare(pair, branch, args.top_k, device, positive_mask=masks.get(branch))
                     report["comparisons"].append(result)
                     print(f"{branch} | {other} vs {key} | " + " | ".join(
                         f"{name}={value:.5f}" if value is not None else f"{name}=NA"
                         for name, value in result.items()
-                        if name in ("jsd_bits", "spearman") or name.startswith("top_")), flush=True)
+                        if name == "spearman" or name.startswith(("jsd_", "top_"))), flush=True)
             save(out, report)
+        if args.shuffled_jsd:
+            report["jsd_summary"] = jsd_summary(report["comparisons"], BRANCHES)
+            for row in report["jsd_summary"]:
+                print(f"[JSD bits] {row['branch']} | pairs={row['pairs']} | "
+                      f"original={row['jsd_bits']:.6f} | shuffled={row['jsd_shuffled_bits']:.6f} | "
+                      f"delta={row['jsd_delta_bits']:+.6f}", flush=True)
         heatmaps(out, report, BRANCHES)
         report["complete"] = True
     except BaseException as exc:

@@ -1,6 +1,7 @@
 """Write per-pair results and one three-panel matrix figure per metric."""
 import csv
 import json
+from statistics import fmean
 
 import numpy as np
 
@@ -13,17 +14,29 @@ TITLES = {"sketch_photo": "Sketch → photo", "sketch_text": "Sketch → text",
           "photo_text": "Photo → text"}
 
 
+def jsd_summary(rows, branches):
+    """Average the per-pair means within each branch."""
+    result = []
+    for branch in branches:
+        pairs = [row for row in rows if row["branch"] == branch]
+        means = {key: fmean(row[key] for row in pairs)
+                 for key in ("jsd_bits", "jsd_shuffled_bits", "jsd_delta_bits")}
+        result.append(dict(branch=branch, pairs=len(pairs), **means))
+    return result
+
+
 def save(out, report):
     temp = out / "summary.tmp"
     temp.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temp.replace(out / "summary.json")
-    rows = report["comparisons"]
-    if rows:
-        with (out / "pairs.tmp").open("w", newline="", encoding="utf-8") as f:
+    for name, rows in (("pairs", report["comparisons"]), ("jsd_summary", report.get("jsd_summary"))):
+        if not rows:
+            continue
+        with (out / f"{name}.tmp").open("w", newline="", encoding="utf-8") as f:
             writer = csv.DictWriter(f, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-        (out / "pairs.tmp").replace(out / "pairs.csv")
+        (out / f"{name}.tmp").replace(out / f"{name}.csv")
 
 
 def matrix(teachers, rows, branch, metric):
@@ -46,12 +59,14 @@ def heatmaps(out, report, branches):
     names = [LABELS[key] for key in teachers]
     metrics = {"jsd_bits": "Jensen–Shannon divergence (bits)  ↓",
                "spearman": "Spearman rank correlation  ↑"}
+    if cfg.get("shuffled_jsd"):
+        metrics["jsd_shuffled_bits"] = "Expected JSD after shuffling negatives (bits)"
     metrics.update({f"top_{k}": f"Top-{k} agreement  ↑" for k in cfg["top_k"]})
     for metric, title in metrics.items():
         fig, axes = plt.subplots(1, 3, figsize=(16, 6.6), layout="constrained")
         fig.suptitle(f"{title}     •     {cfg['dataset']}     •     {report['plan']['rows']:,} rows",
                      fontsize=16, weight="bold")
-        palette = {"jsd_bits": "Blues", "spearman": "RdBu"}.get(metric, "YlGnBu")
+        palette = {"jsd_bits": "Blues", "jsd_shuffled_bits": "Blues", "spearman": "RdBu"}.get(metric, "YlGnBu")
         cmap = plt.get_cmap(palette).copy()
         cmap.set_bad("#eef1f4")
         for ax, branch in zip(axes, branches):

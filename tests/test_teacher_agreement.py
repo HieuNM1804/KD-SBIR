@@ -2,6 +2,7 @@
 import argparse
 import csv
 import json
+from itertools import permutations
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,6 +24,39 @@ from src.teachers import TEACHERS
 
 
 class MetricTests(unittest.TestCase):
+    def test_expected_shuffled_jsd_matches_exhaustive_permutations(self):
+        a = torch.tensor([[4., -1., 2., 0., 3.], [1., 5., 2., 4., 0.],
+                          [-2., 0., 3., 1., 1.], [2., 5., 1., 1., 3.]], dtype=torch.double)
+        b = a.flip(1)
+        mask = torch.tensor([[1, 0, 1, 0, 0], [0, 0, 0, 1, 0],
+                             [1, 1, 1, 1, 0], [1, 1, 1, 1, 1]], dtype=torch.bool)
+        expected = []
+        for p, q, keep in zip(a.softmax(1).numpy(), b.softmax(1).numpy(), mask.numpy()):
+            negatives = np.flatnonzero(~keep)
+            values = []
+            for perm in permutations(negatives):
+                shuffled = q.copy()
+                shuffled[negatives] = q[list(perm)]
+                values.append(jensenshannon(p, shuffled, base=2)**2)
+            expected.append(np.mean(values))
+        original, = compare({"a": a, "b": b}, "test", [1], "cpu")
+        self.assertNotIn("jsd_shuffled_bits", original)
+        for left, right in ((a, b), (b, a)):
+            row, = compare({"a": left, "b": right}, "test", [1], "cpu",
+                           rows_per_chunk=3, positive_mask=mask)
+            self.assertAlmostEqual(row["jsd_bits"], original["jsd_bits"], places=12)
+            self.assertAlmostEqual(row["jsd_shuffled_bits"], np.mean(expected), places=12)
+            self.assertAlmostEqual(row["jsd_delta_bits"], np.mean(expected) - original["jsd_bits"], places=12)
+
+    def test_shuffled_delta_can_be_negative_and_handles_underflow(self):
+        a = torch.tensor([[0., 1000., -1000.]])
+        b = torch.tensor([[0., -1000., 1000.]])
+        row, = compare({"a": a, "b": b}, "test", [1], "cpu",
+                       positive_mask=torch.tensor([[True, False, False]]))
+        self.assertAlmostEqual(row["jsd_bits"], 1.)
+        self.assertAlmostEqual(row["jsd_shuffled_bits"], .5)
+        self.assertAlmostEqual(row["jsd_delta_bits"], -.5)
+
     def test_rank_ties_jsd_and_top_k_against_references(self):
         a = torch.tensor([[3., 3., 1., 0.], [2., 3., 0., 1.], [1., 1., 1., 1.]])
         b = torch.tensor([[2., 1., 0., 3.], [1., 0., 3., 2.], [0., 2., 3., 1.]])
@@ -106,6 +140,19 @@ class CacheTests(unittest.TestCase):
             _, _, photo, sketch, _ = data[draw]
             self.assertEqual(pair.tolist(), [int(sketch), int(photo)])
 
+    def test_positives_include_same_class_and_repeated_slots(self):
+        plan = torch.tensor([[[0, 1], [3, 4], [2, 1], [1, 2]], [[6, 6], [3, 4], [7, 8], [4, 5]]])
+        masks = runner.positive_masks(self.data, plan)
+        self.assertEqual(masks["sketch_photo"].shape, (8, 4))
+        self.assertEqual(masks["sketch_photo"][0].tolist(), [True, False, True, True])
+        self.assertEqual(masks["sketch_photo"][4].tolist(), [True, False, True, False])
+        for branch in ("sketch_text", "photo_text"):
+            self.assertEqual(masks[branch].sum(1).tolist(), [1] * 8)
+            self.assertEqual(masks[branch].long().argmax(1).tolist(), [0, 1, 0, 0, 2, 1, 2, 1])
+        plan[0, 0, 1] = 4
+        with self.assertRaisesRegex(ValueError, "labels disagree"):
+            runner.positive_masks(self.data, plan)
+
     def test_incompatible_cache_is_skipped_and_bad_tensor_rejected(self):
         key = self.cfg.teachers[0]
         for field, value in (("pretrain_epochs", 5), ("sketch_fingerprint", "wrong"),
@@ -133,6 +180,7 @@ class CacheTests(unittest.TestCase):
         out, = (self.root / "results").iterdir()
         report = json.loads((out / "summary.json").read_text())
         self.assertTrue(report["complete"])
+        self.assertNotIn("jsd_summary", report)
         self.assertEqual(report["plan"]["rows"], 8)
         with (out / "pairs.csv").open() as stream:
             rows = list(csv.DictReader(stream))
@@ -143,6 +191,28 @@ class CacheTests(unittest.TestCase):
             grid = matrix(self.cfg.teachers, report["comparisons"], branch, "spearman")
             np.testing.assert_allclose(grid, grid.T)
             self.assertEqual(np.isfinite(grid).sum(), 20)
+
+    def test_shuffled_jsd_report(self):
+        for key in self.cfg.teachers:
+            torch.save(self.payload(key), self.root / f"{key}.pt")
+        with patch("torch.cuda.is_available", return_value=False):
+            runner.main(self.flags + ["--cache_only", "--shuffled_jsd"])
+        out, = (self.root / "results").iterdir()
+        report = json.loads((out / "summary.json").read_text())
+        self.assertTrue(report["complete"])
+        self.assertTrue((out / "heatmap_jsd_shuffled_bits.png").is_file())
+        with (out / "pairs.csv").open() as f:
+            pairs = list(csv.DictReader(f))
+        with (out / "jsd_summary.csv").open() as f:
+            means = list(csv.DictReader(f))
+        self.assertEqual(len(pairs), 30)
+        self.assertEqual(len(means), 3)
+        for row, summary in zip(means, report["jsd_summary"]):
+            self.assertEqual(int(row["pairs"]), 10)
+            for key in ("jsd_bits", "jsd_shuffled_bits", "jsd_delta_bits"):
+                values = [float(p[key]) for p in pairs if p["branch"] == row["branch"]]
+                self.assertAlmostEqual(float(row[key]), np.mean(values))
+                self.assertEqual(float(row[key]), summary[key])
 
     def test_missing_cache_trains_only_prompts_in_memory(self):
         import open_clip
