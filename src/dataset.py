@@ -1,5 +1,4 @@
 import os
-import glob
 import hashlib
 import numpy as np
 import torch
@@ -45,6 +44,17 @@ def normal_transform(size=224):
     ])
 
 
+def image_paths(root, mode, category):
+    # Some class folders also contain subdirectories such as _contact_sheets.
+    directory = os.path.join(root, mode, category)
+    if not os.path.isdir(directory):
+        return []
+    extensions = Image.registered_extensions()
+    with os.scandir(directory) as entries:
+        return sorted(e.path for e in entries if e.is_file() and not e.name.startswith(".")
+                      and os.path.splitext(e.name)[1].lower() in extensions)
+
+
 class TrainDataset(torch.utils.data.Dataset):
     def __init__(self, args):
         self.seed = args.seed
@@ -53,7 +63,10 @@ class TrainDataset(torch.utils.data.Dataset):
 
         sketch_root = os.path.join(args.root, "sketch")
         excluded = set(UNSEEN_CLASSES[args.dataset]) | {".ipynb_checkpoints"}
-        self.all_categories = sorted(set(os.listdir(sketch_root)) - excluded)
+        with os.scandir(sketch_root) as entries:
+            self.all_categories = sorted(
+                e.name for e in entries if e.is_dir() and e.name not in excluded
+            )
         self.category_to_label = {
             category: label for label, category in enumerate(self.all_categories)
         }
@@ -61,12 +74,10 @@ class TrainDataset(torch.utils.data.Dataset):
         self.all_photos_path = {}
 
         for category in self.all_categories:
-            sketch_paths = sorted(
-                glob.glob(os.path.join(args.root, "sketch", category, "*"))
-            )
-            photo_paths = sorted(
-                glob.glob(os.path.join(args.root, "photo", category, "*"))
-            )
+            sketch_paths = image_paths(args.root, "sketch", category)
+            photo_paths = image_paths(args.root, "photo", category)
+            if not sketch_paths or not photo_paths:
+                raise ValueError(f"Missing sketches or photos for seen class {category!r}")
             self.all_sketches_path.extend(sketch_paths)
             self.all_photos_path[category] = photo_paths
 
@@ -103,10 +114,7 @@ class ValidDataset(torch.utils.data.Dataset):
 
         unseen_paths = []
         for category in self.unseen_classes:
-            paths = glob.glob(
-                os.path.join(args.root, mode, category, "*")
-            )
-            unseen_paths.extend(sorted(paths))
+            unseen_paths.extend(image_paths(args.root, mode, category))
 
         self.paths = unseen_paths
 

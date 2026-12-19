@@ -7,8 +7,9 @@ from torchmetrics.functional.retrieval import (
     retrieval_precision,
 )
 from clip import clip
-from clip.model import build_model
 from src.losses import loss_fn
+from src.students import load_student
+
 
 def _retrieval_metrics(
     query_features,
@@ -52,17 +53,6 @@ def _retrieval_metrics(
         )
 
     return ap.mean(), precision_at_k.mean(), map_k, p_k
-
-
-def _load_clip_model(backbone):
-    model_path = clip.download_model(backbone)
-    try:
-        model = torch.jit.load(model_path, map_location="cpu").eval()
-        state_dict = model.state_dict()
-    except RuntimeError:
-        state_dict = torch.load(model_path, map_location="cpu")
-
-    return build_model(state_dict)
 
 
 def freeze_clip(clip_model):
@@ -117,11 +107,15 @@ class CustomCLIP(nn.Module):
         self.clip_model = clip_model
         self.dtype = clip_model.dtype
 
-        visual_width = clip_model.visual.ln_pre.normalized_shape[0]
-        prompt_depth = min(
-            cfg.prompt_depth,
-            clip_model.visual.transformer.layers,
-        )
+        if hasattr(clip_model, "visual_width"):
+            visual_width = clip_model.visual_width
+            visual_layers = clip_model.visual_layers
+            tokenize = clip_model.tokenize
+        else:
+            visual_width = clip_model.visual.ln_pre.normalized_shape[0]
+            visual_layers = clip_model.visual.transformer.layers
+            tokenize = clip.tokenize
+        prompt_depth = min(cfg.prompt_depth, visual_layers)
         self.classnames = tuple(classnames)
         self.image_text_active = cfg.lambda_modality > 0
         self.photo_visual_prompt = IndependentVisualPromptLearner(
@@ -146,12 +140,12 @@ class CustomCLIP(nn.Module):
         ]
         self.register_buffer(
             "_student_photo_tokens",
-            clip.tokenize(photo_texts),
+            tokenize(photo_texts),
             persistent=False,
         )
         self.register_buffer(
             "_student_sketch_tokens",
-            clip.tokenize(sketch_texts),
+            tokenize(sketch_texts),
             persistent=False,
         )
         self.register_buffer(
@@ -245,10 +239,12 @@ class ZS_SBIR(pl.LightningModule):
     def __init__(self, args, classnames):
         super().__init__()
         self.args = args
-        clip_model = _load_clip_model(args.backbone)
+        self.save_hyperparameters(vars(args), logger=False)
+        clip_model = load_student(args.student, args.weights)
 
         self.distance_fn = lambda x, y: F.cosine_similarity(x, y)
         self.best_precision = 0.0
+        self.retrieval_history = []
 
         self.model = CustomCLIP(
             cfg=args,
@@ -258,6 +254,12 @@ class ZS_SBIR(pl.LightningModule):
 
         self.val_step_outputs_sk = []
         self.val_step_outputs_ph = []
+
+    def on_save_checkpoint(self, checkpoint):
+        # Full checkpoints include the frozen backbone. Release cached blocks
+        # before serialization on memory-constrained CUDA hosts.
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
 
     def configure_optimizers(self):
         student_params = [
@@ -353,7 +355,14 @@ class ZS_SBIR(pl.LightningModule):
         )
         self.log("mAP", mAP, on_step=False, on_epoch=True)
         self.log("precision", precision, on_step=False, on_epoch=True)
-        if self.global_step > 0:
+        if not self.trainer.sanity_checking and self.global_step > 0:
+            self.retrieval_history.append({
+                "epoch": self.current_epoch + 1,
+                "mAP": mAP.item(),
+                "map_k": map_k or "all",
+                "precision": precision.item(),
+                "p_k": p_k,
+            })
             self.best_precision = max(
                 self.best_precision,
                 precision.item(),

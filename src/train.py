@@ -5,6 +5,8 @@ import os
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
 import argparse
+import json
+from pathlib import Path
 import random
 
 import numpy as np
@@ -17,6 +19,7 @@ from pytorch_lightning.loggers import TensorBoardLogger
 from src.dataset import TrainDataset, ValidDataset, WorkerInvariantSampler
 from src.data_config import UNSEEN_CLASSES
 from src.model import ZS_SBIR
+from src.students import STUDENTS, student_key
 
 
 def seed_everything(seed):
@@ -83,8 +86,10 @@ def get_loaders(args):
     return train_loader, val_sketch_loader, val_photo_loader
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Train one directly supervised CLIP or TinyCLIP student."
+    )
     parser.add_argument(
         "--root",
         type=str,
@@ -95,25 +100,29 @@ if __name__ == "__main__":
         "--ckpt_path",
         type=str,
         default="",
-        help="Student checkpoint to resume.",
+        help="Initialize weights from a matching student checkpoint.",
     )
     parser.add_argument(
         "--dataset",
         type=str,
-        default="sketchy_1",
+        default="sketchy_2",
         choices=sorted(UNSEEN_CLASSES),
         help="Zero-shot split.",
     )
-    parser.add_argument("--backbone", type=str, default="ViT-B/32")
+    parser.add_argument(
+        "--student", "--backbone", choices=tuple(STUDENTS),
+        type=student_key, default="openai_b32",
+        help="Select one original student checkpoint.",
+    )
+    parser.add_argument(
+        "--weights", help="Optional local .pt file or HF snapshot directory.",
+    )
     parser.add_argument("--max_size", type=int, default=224)
     parser.add_argument(
         "--n_ctx_visual",
         type=int,
-        default=4,
-        help=(
-            "Number of independent random deep visual-prompt tokens per "
-            "modality; 0 disables visual prompts."
-        ),
+        default=3,
+        help="Number of deep visual prompt tokens per modality.",
     )
     parser.add_argument(
         "--prompt_depth",
@@ -129,22 +138,22 @@ if __name__ == "__main__":
         default=42,
         help="Random seed for Python, NumPy, PyTorch, and DataLoader workers.",
     )
-    parser.add_argument("--lr", type=float, default=4e-5)
+    parser.add_argument("--lr", type=float, default=0.11)
     parser.add_argument(
         "--momentum",
         type=float,
-        default=0.9,
+        default=0.95,
         help="SGD momentum for student optimization.",
     )
     parser.add_argument(
         "--weight_decay",
         type=float,
-        default=1e-3,
+        default=1e-4,
         help="SGD weight decay for student optimization.",
     )
     parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--test_batch_size", type=int, default=1024)
-    parser.add_argument("--epochs", type=int, default=3)
+    parser.add_argument("--test_batch_size", type=int, default=128)
+    parser.add_argument("--epochs", type=int, default=5)
     parser.add_argument(
         "--workers",
         type=int,
@@ -166,7 +175,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--lambda_domain",
         type=float,
-        default=3.0,
+        default=2.0,
         help="Weight for sketch-to-photo one-hot cross-entropy (paired photo only).",
     )
     parser.add_argument(
@@ -178,7 +187,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--lambda_modality",
         type=float,
-        default=0.0,
+        default=2.0,
         help=(
             "Shared weight for the sum of photo-text and sketch-text "
             "class cross-entropy losses."
@@ -187,36 +196,42 @@ if __name__ == "__main__":
     parser.add_argument(
         "--image_text_kd_temperature",
         type=float,
-        default=0.1,
-        help="Shared fallback temperature for photo-text and sketch-text classification.",
+        default=None,
+        help="Override both image-text temperatures unless set separately.",
     )
     parser.add_argument(
         "--photo_text_kd_temperature",
         type=float,
         default=None,
-        help="Photo-text temperature, defaults to the shared temperature.",
+        help="Photo-text temperature (default 0.15).",
     )
     parser.add_argument(
         "--sketch_text_kd_temperature",
         type=float,
         default=None,
-        help="Sketch-text temperature, defaults to the shared temperature.",
+        help="Sketch-text temperature (default 0.02).",
     )
     parser.add_argument(
         "--exp_name",
         type=str,
-        default="teacher_visual_student_visual_only",
+        default=None,
+        help="Run name, defaults to direct_<student>_<dataset>.",
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not args.exp_name:
+        args.exp_name = f"direct_{args.student}_{args.dataset}"
+    shared = args.image_text_kd_temperature
     if args.photo_text_kd_temperature is None:
-        args.photo_text_kd_temperature = args.image_text_kd_temperature
+        args.photo_text_kd_temperature = 0.15 if shared is None else shared
     if args.sketch_text_kd_temperature is None:
-        args.sketch_text_kd_temperature = args.image_text_kd_temperature
-    if args.n_ctx_visual < 0:
-        parser.error("--n_ctx_visual must be greater than or equal to 0.")
-    if args.prompt_depth < 1:
-        parser.error("--prompt_depth must be greater than or equal to 1.")
+        args.sketch_text_kd_temperature = 0.02 if shared is None else shared
+    if args.max_size != 224:
+        parser.error("All five checkpoints expect --max_size 224.")
+    if args.n_ctx_visual < 1 or not 1 <= args.prompt_depth <= 12:
+        parser.error("Use at least one prompt token and a depth from 1 to 12.")
+    if args.batch_size < 2 or args.test_batch_size < 1 or args.epochs < 1 or args.workers < 0:
+        parser.error("Need batch_size >= 2, positive epochs and test_batch_size, and workers >= 0.")
     if args.momentum < 0:
         parser.error("--momentum must be non-negative.")
     if args.weight_decay < 0:
@@ -229,25 +244,45 @@ if __name__ == "__main__":
         parser.error("Enable at least one of --lambda_domain or --lambda_modality.")
     if args.kd_temperature <= 0:
         parser.error("--kd_temperature must be greater than 0.")
-    if args.image_text_kd_temperature <= 0:
+    if shared is not None and shared <= 0:
         parser.error("--image_text_kd_temperature must be greater than 0.")
     if args.photo_text_kd_temperature <= 0:
         parser.error("--photo_text_kd_temperature must be greater than 0.")
     if args.sketch_text_kd_temperature <= 0:
         parser.error("--sketch_text_kd_temperature must be greater than 0.")
+    if args.ckpt_path and not os.path.isfile(args.ckpt_path):
+        parser.error(f"Student checkpoint not found: {args.ckpt_path}")
+    return args
+
+
+def checkpoint_callbacks(directory):
+    best = ModelCheckpoint(
+        monitor="precision", dirpath=directory, filename="{epoch:02d}-{precision:.4f}",
+        save_top_k=1, mode="max",
+    )
+    # A monitored callback may skip save_last on ties or regressions. Without
+    # a monitor, Lightning keeps the latest epoch in best_model_path.
+    last = ModelCheckpoint(
+        monitor=None, dirpath=directory, filename="last",
+        save_top_k=1, every_n_epochs=1, save_on_train_epoch_end=True,
+    )
+    return best, last
+
+
+def run(args):
+    print(f"[Direct supervised] student={args.student}, model={STUDENTS[args.student].name}, "
+          f"dataset={args.dataset}, epochs={args.epochs}", flush=True)
     logger = TensorBoardLogger("tb_logs", name=args.exp_name)
 
-    checkpoint_callback = ModelCheckpoint(
-        monitor="precision",
-        dirpath=f"saved_models/{args.exp_name}",
-        filename="{epoch:02d}-{precision:.4f}",
-        save_top_k=1,
-        mode="max",
-        save_last=True,
-    )
-
+    best_checkpoint, last_checkpoint = checkpoint_callbacks(f"saved_models/{args.exp_name}")
     train_loader, val_sketch_loader, val_photo_loader = get_loaders(args)
-    progress_bar = TQDMProgressBar(refresh_rate=20)
+    if not len(train_loader):
+        raise ValueError("No complete training batch. Check --root, --dataset and --batch_size.")
+    if not len(val_sketch_loader) or not len(val_photo_loader):
+        raise ValueError("Unseen sketches or photos missing. Check --root and --dataset.")
+    callbacks = [best_checkpoint, last_checkpoint]
+    if args.progress:
+        callbacks.append(TQDMProgressBar(refresh_rate=20))
 
     trainer = Trainer(
         accelerator="gpu",
@@ -259,13 +294,35 @@ if __name__ == "__main__":
         logger=logger,
         check_val_every_n_epoch=1,
         enable_progress_bar=args.progress,
-        callbacks=[checkpoint_callback, progress_bar],
+        callbacks=callbacks,
     )
 
     model = ZS_SBIR(args=args, classnames=train_loader.dataset.all_categories)
     if os.path.isfile(args.ckpt_path):
-        print(f"Resuming training from {args.ckpt_path}")
+        print(f"Initializing student weights from {args.ckpt_path}")
         ckpt = torch.load(args.ckpt_path, map_location="cpu")
-        model.load_state_dict(ckpt["state_dict"], strict=False)
+        saved_student = ckpt.get("hyper_parameters", {}).get("student")
+        if saved_student is not None and saved_student != args.student:
+            raise ValueError(f"Checkpoint is for {saved_student}, requested {args.student}.")
+        model.load_state_dict(ckpt["state_dict"], strict=True)
+        del ckpt
 
     trainer.fit(model, train_loader, [val_sketch_loader, val_photo_loader])
+    history = model.retrieval_history
+    if not history:
+        raise RuntimeError("No retrieval scores recorded. Check the split and batch sizes.")
+    best = max(history, key=lambda row: row["precision"])
+    summary = dict(config=vars(args), history=history, best=best, last=history[-1])
+    metrics_path = Path(last_checkpoint.best_model_path).with_suffix(".json")
+    metrics_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+    for tag, path in (("best", best_checkpoint.best_model_path),
+                      ("last", last_checkpoint.best_model_path)):
+        row = summary[tag]
+        print(f"{args.student} {tag} epoch {row['epoch']} "
+              f"mAP@{row['map_k']}={row['mAP']:.2%} "
+              f"P@{row['p_k']}={row['precision']:.2%} ({path})")
+    print(f"Retrieval summary: {metrics_path}")
+
+
+if __name__ == "__main__":
+    run(parse_args())
