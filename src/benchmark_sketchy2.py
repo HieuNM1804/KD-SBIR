@@ -34,7 +34,10 @@ def parse_args(argv=None):
     parser.add_argument("--gallery-batch-size", type=int, default=64)
     parser.add_argument("--workers", type=int, default=2, help="Gallery loading only")
     parser.add_argument("--warmup", type=int, default=30)
-    parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--iterations", type=int, help="Shared count unless overridden per stage")
+    parser.add_argument("--gpu-iterations", type=int, help="GPU encoder calls (default 1000)")
+    parser.add_argument("--cpu-iterations", type=int, help="CPU encoder calls (default 100)")
+    parser.add_argument("--e2e-iterations", type=int, help="Distinct retrieval queries (default 1000)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--teacher-prompts", type=Path, help="Optional main teacher cache")
     parser.add_argument("--clip-prompts", type=Path, help="Optional main student checkpoint")
@@ -44,7 +47,15 @@ def parse_args(argv=None):
         parser.error("--e2e-device must also be in --devices")
     if len(set(args.devices)) != len(args.devices) or len(set(args.models)) != len(args.models):
         parser.error("List each model and device only once")
-    if min(args.cpu_threads, args.gallery_batch_size, args.iterations) < 1 or min(args.warmup, args.workers) < 0:
+    for stage, default in (("gpu", 1000), ("cpu", 100), ("e2e", 1000)):
+        key = f"{stage}_iterations"
+        if getattr(args, key) is None:
+            setattr(args, key, args.iterations if args.iterations is not None else default)
+        if getattr(args, key) < 1:
+            parser.error(f"--{stage}-iterations must be positive")
+    if args.iterations is not None and args.iterations < 1:
+        parser.error("--iterations must be positive")
+    if min(args.cpu_threads, args.gallery_batch_size) < 1 or min(args.warmup, args.workers) < 0:
         parser.error("Check CPU threads, batch size, workers, warm-up and iteration counts")
     return args
 
@@ -107,7 +118,8 @@ def run_group(key, args, files, protocol, device_name, output, report):
             details.setdefault("cache_max_abs_error", {})[device_name] = model.max_error
         print(f"  {LABELS[name]} | {details['parameters']['query_parameters']/1e6:.3f} M | "
               f"{details['flops']['total']/1e9:.3f} GFLOPs | encoder", flush=True)
-        values = measure_encoder(model, example, args.warmup, args.iterations)
+        iterations = args.gpu_iterations if device_name == "cuda" else args.cpu_iterations
+        values = measure_encoder(model, example, args.warmup, iterations)
         details[device_name] = values
         print(f"  {device_name} median {values['p50_ms']:.3f} ms", flush=True)
         if "profile" not in details:
@@ -148,7 +160,7 @@ def main(argv=None):
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     env = environment()
     print(*device_lines(env, config), sep="\n", flush=True)
-    protocol = make_protocol(args.root, args.warmup, args.iterations, args.seed)
+    protocol = make_protocol(args.root, args.warmup, args.e2e_iterations, args.seed)
     manifest = protocol.manifest()
     if (protocol.sketch_count, len(protocol.photos)) != (12694, 12552):
         print("Warning: counts differ from the reference split (12,694 sketches / 12,552 photos). "

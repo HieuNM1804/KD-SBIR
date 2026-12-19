@@ -63,14 +63,20 @@ def environment():
 
 
 def device_lines(env, cfg):
+    counts = []
+    if "cuda" in cfg["devices"]:
+        counts.append(f"GPU encoder {cfg['gpu_iterations']}")
+    if "cpu" in cfg["devices"]:
+        counts.append(f"CPU encoder {cfg['cpu_iterations']}")
+    counts.append(f"E2E {cfg['e2e_iterations']} queries")
     return [
         f"GPU {env['gpu']} | {env.get('vram_gib', '-')} GiB | {cfg['gpu_precision']} | "
         f"CUDA {env['cuda']} | cuDNN {env['cudnn']}",
         f"NVIDIA device, driver, memory | {env.get('nvidia_smi', 'unavailable')}",
         f"CPU {env['cpu']} | {env['cpu_threads']} threads | {cfg['cpu_precision']}",
         f"PyTorch {env['packages']['torch']} | Python {env['python']} | {env['platform']}",
-        f"Encoder batch 1 | E2E {cfg['e2e_device']} | {cfg['warmup']} warm-up | "
-        f"{cfg['iterations']} measured | all times in ms",
+        f"Encoder batch 1 | E2E {cfg['e2e_device']} | {cfg['warmup']} warm-up per stage | all times in ms",
+        "Measured | " + " | ".join(counts),
     ]
 
 

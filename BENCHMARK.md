@@ -33,7 +33,8 @@ and Hugging Face Hub dependencies stay separate from the notebook kernel.
     --models clipat seco dfn5b_h14 clip_b32 tinyclip_61m seco_cached \
     --devices cuda cpu --e2e-device cuda \
     --gpu-precision fp16 --cpu-precision fp16 --cpu-threads 8 \
-    --warmup 30 --iterations 100 --seed 42 \
+    --warmup 30 --gpu-iterations 1000 --cpu-iterations 100 --e2e-iterations 1000 \
+    --seed 42 \
     --gallery-batch-size 64 --workers 2 \
     --output-dir /content/sketchy2_benchmark
 ```
@@ -46,7 +47,10 @@ verified before use. The default cache is `/content/encoder_cost_models`.
 Use `--models-root PATH` to reuse a cache and `--download-mode offline` to
 require all requested files to be present and verified.
 
-For an initial check use `--warmup 1 --iterations 2 --devices cuda`. This still
+Use `--iterations 100` alone to reproduce the original 100 samples per stage.
+Stage-specific counts override the shared count regardless of argument order.
+For an initial check replace the sampling and device flags with
+`--warmup 1 --iterations 2 --devices cuda`. This still
 builds the entire photo gallery. To reduce memory use, decrease
 `--gallery-batch-size` or use `--workers 0`. These only affect gallery creation.
 For CPU-only testing use `--devices cpu --e2e-device cpu`. A missing CUDA device
@@ -92,7 +96,9 @@ The path hash covers ordered relative names. It does not verify image bytes.
   embedding build and cache construction are outside the query timer.
   Gallery duration and shape are recorded separately.
 - **Sampling** uses seed 42 and the same 30 distinct warm-up sketches and
-  100 other distinct measured sketches for every model. Batch size is one.
+  1,000 other distinct measured sketches for every model. The GPU encoder
+  runs 1,000 timed calls and the CPU encoder runs 100, each after 30 warm-up
+  calls on a resident tensor. Batch size is one.
   CUDA is synchronized before and after each timed call. P50 is the median
   and P95 uses linear interpolation between sorted samples. Encoder and
   E2E timings are independent measurements.

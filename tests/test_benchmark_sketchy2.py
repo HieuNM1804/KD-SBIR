@@ -86,7 +86,7 @@ class ProtocolTests(unittest.TestCase):
         options = ["--root", str(self.root), "--output-dir", str(self.root / "out"),
                    "--models", "seco", "seco_cached", "--devices", "cpu", "--cpu-threads", "2",
                    "--cpu-precision", "fp32", "--e2e-device", "cpu", "--warmup", "1",
-                   "--iterations", "2", "--workers", "0"]
+                   "--iterations", "2", "--cpu-iterations", "3", "--workers", "0"]
         meta = dict(parameters={"query_parameters": 5}, flops={"total": 10})
         variants = {"seco": (ColorModel(), meta), "seco_cached": (ColorModel(), meta)}
         variants["seco_cached"][0].max_error = {"sketch": 0.0, "photo": 0.0}
@@ -113,6 +113,8 @@ class ProtocolTests(unittest.TestCase):
             samples = list(csv.DictReader(stream))
         paths = [row["query"] for row in samples if row["stage"] == "e2e"]
         self.assertEqual(paths, report["protocol"]["measured_paths"] * 2)
+        self.assertEqual(len(paths), 4)
+        self.assertEqual(len(samples), 10)
         failed = json.loads((partial / "summary.json").read_text())
         self.assertFalse(failed["complete"])
         self.assertIn("cpu", failed["models"]["seco"])
@@ -123,7 +125,12 @@ class ModelTests(unittest.TestCase):
     def test_reference_counts_and_defaults(self):
         args = bench.parse_args([])
         self.assertEqual(args.models, list(LABELS))
-        self.assertEqual((args.iterations, args.warmup, args.cpu_threads), (100, 30, 8))
+        self.assertEqual((args.warmup, args.cpu_threads), (30, 8))
+        self.assertEqual((args.gpu_iterations, args.cpu_iterations, args.e2e_iterations), (1000, 100, 1000))
+        legacy = bench.parse_args(["--iterations", "7"])
+        self.assertEqual((legacy.gpu_iterations, legacy.cpu_iterations, legacy.e2e_iterations), (7, 7, 7))
+        custom = bench.parse_args(["--gpu-iterations", "9", "--iterations", "3", "--e2e-iterations", "8"])
+        self.assertEqual((custom.gpu_iterations, custom.cpu_iterations, custom.e2e_iterations), (9, 3, 8))
         self.assertEqual((args.gpu_precision, args.cpu_precision), ("fp16", "fp16"))
         self.assertEqual(args.e2e_device, "cuda")
         for key, tokens, expected in [("clip_b32", 3, 9.339), ("tinyclip_61m", 3, 6.532),
