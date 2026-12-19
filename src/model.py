@@ -12,7 +12,7 @@ from src.dataset import TeacherFeatureDataset
 from src.losses import loss_fn
 from src.teacher_prompts import build_teacher_prompt_controller
 from src.teachers import TEACHERS
-from src.teacher_training import load_backbone, train_teacher_epoch
+from src.teacher_training import load_backbone, train_teacher_prompts
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -229,9 +229,9 @@ class CustomCLIP(nn.Module):
         return output
 
     def prepare_teacher(self, train_dataset):
-        """Fit once and encode every seen image once for evaluation and KD."""
+        """Encode all seen images with the final teacher for both evaluation and KD."""
         cfg = self.cfg
-        stats = train_teacher_epoch(
+        stats = train_teacher_prompts(
             cfg, self._teacher, self.teacher_prompts, train_dataset, cfg.workers, cfg.progress
         )
         self.teacher_prompts.eval().requires_grad_(False)
@@ -378,6 +378,14 @@ class ZS_SBIR(pl.LightningModule):
 
         self.val_step_outputs_sk = []
         self.val_step_outputs_ph = []
+
+    def prepare_teacher(self, data):
+        teacher_device = self.model._teacher.visual.conv1.weight.device
+        stats = self.model.prepare_teacher(data)
+        self.report.record(
+            "teacher", stats["epoch"], data.teacher_sketch_features, data.teacher_photo_features,
+            teacher_device, training=stats,
+        )
 
     def configure_optimizers(self):
         student_params = [

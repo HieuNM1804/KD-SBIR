@@ -1,4 +1,4 @@
-"""Frozen teacher loading and visual prompt optimization for one epoch."""
+"""Frozen teacher loading and visual prompt optimization for final-epoch distillation."""
 import torch
 from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
@@ -44,8 +44,8 @@ def load_backbone(key, device):
     return teacher
 
 
-def train_teacher_epoch(cfg, teacher, prompts, train_dataset, workers, show_progress):
-    """Train prompt banks for exactly one complete sampler pass."""
+def train_teacher_prompts(cfg, teacher, prompts, train_dataset, workers, show_progress):
+    """Keep optimizer, scaler and sampler state across all teacher epochs."""
     def encode(images, modality):
         if cfg.teacher_prompt_gradient_checkpointing and torch.is_grad_enabled():
             return checkpoint(lambda x: prompts(x, modality), images, use_reentrant=False)
@@ -78,59 +78,61 @@ def train_teacher_epoch(cfg, teacher, prompts, train_dataset, workers, show_prog
         enabled=teacher_device.type == "cuda",
     )
 
-    retrieval_total = 0.0
-    steps = 0
-    skipped = 0
-    batches = tqdm(
-        loader,
-        desc="Teacher prompt pretrain 1/1",
-        disable=not show_progress,
-    )
-    with torch.enable_grad():
-        for photo, sketch, _, _, labels in batches:
-            if labels.min() == labels.max():
-                # No valid negative. The loss would be a detached zero.
-                skipped += 1
-                continue
-            photo = photo.to(
-                teacher_device, dtype=teacher_dtype, non_blocking=True
-            )
-            sketch = sketch.to(
-                teacher_device, dtype=teacher_dtype, non_blocking=True
-            )
-            labels = labels.to(teacher_device, non_blocking=True)
-            with torch.amp.autocast(
-                "cuda",
-                dtype=torch.float16,
-                enabled=teacher_device.type == "cuda",
-            ):
-                photo_features = encode(photo, "photo")
-                sketch_features = encode(sketch, "sketch")
-                retrieval = batch_hard_teacher_triplet_loss(
-                    sketch_features,
-                    photo_features,
-                    labels,
-                    cfg.teacher_triplet_margin,
-                )
-                loss = cfg.lambda_teacher_retrieval * retrieval
-            optimizer.zero_grad(set_to_none=True)
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-
-            retrieval_total += retrieval.detach().item()
-            steps += 1
-            if show_progress:
-                batches.set_postfix(
-                    T_TRI=f"{retrieval.item():.3f}",
-                )
-    if steps == 0:
-        raise RuntimeError(
-            "Teacher pretraining requires a full batch containing at least two classes."
+    history = []
+    for epoch in range(1, cfg.teacher_pretrain_epochs + 1):
+        retrieval_total = 0.0
+        steps = 0
+        skipped = 0
+        batches = tqdm(
+            loader,
+            desc=f"Teacher prompt pretrain {epoch}/{cfg.teacher_pretrain_epochs}",
+            disable=not show_progress,
         )
-    print(
-        f"[Teacher Pretrain] epoch=1, "
-        f"retrieval={retrieval_total / steps:.6f}"
-    )
-    return dict(epoch=1, steps=steps, skipped_single_class=skipped,
-                retrieval_loss=retrieval_total / steps)
+        with torch.enable_grad():
+            for photo, sketch, _, _, labels in batches:
+                if labels.min() == labels.max():
+                    # No valid negative. The loss would be a detached zero.
+                    skipped += 1
+                    continue
+                photo = photo.to(
+                    teacher_device, dtype=teacher_dtype, non_blocking=True
+                )
+                sketch = sketch.to(
+                    teacher_device, dtype=teacher_dtype, non_blocking=True
+                )
+                labels = labels.to(teacher_device, non_blocking=True)
+                with torch.amp.autocast(
+                    "cuda",
+                    dtype=torch.float16,
+                    enabled=teacher_device.type == "cuda",
+                ):
+                    photo_features = encode(photo, "photo")
+                    sketch_features = encode(sketch, "sketch")
+                    retrieval = batch_hard_teacher_triplet_loss(
+                        sketch_features,
+                        photo_features,
+                        labels,
+                        cfg.teacher_triplet_margin,
+                    )
+                    loss = cfg.lambda_teacher_retrieval * retrieval
+                optimizer.zero_grad(set_to_none=True)
+                scaler.scale(loss).backward()
+                scaler.step(optimizer)
+                scaler.update()
+
+                retrieval_total += retrieval.detach().item()
+                steps += 1
+                if show_progress:
+                    batches.set_postfix(
+                        T_TRI=f"{retrieval.item():.3f}",
+                    )
+        if steps == 0:
+            raise RuntimeError(
+                "Teacher pretraining requires a full batch containing at least two classes."
+            )
+        mean_loss = retrieval_total / steps
+        print(f"[Teacher Pretrain] epoch={epoch}, retrieval={mean_loss:.6f}", flush=True)
+        history.append(dict(epoch=epoch, steps=steps, skipped_single_class=skipped,
+                            retrieval_loss=mean_loss))
+
+    return dict(**history[-1], history=history, total_steps=sum(item["steps"] for item in history))

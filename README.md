@@ -5,7 +5,8 @@ at `bd6c988`. It evaluates **only seen classes**. Use the numbers to inspect fit
 on the training set. Zero-shot generalization requires a separate experiment.
 
 1. Select one teacher and one dataset split. Load the original pretrained
-   weights and train the sketch and photo prompt banks for exactly one epoch.
+   weights and train the sketch and photo prompt banks for the requested number
+   of epochs. The default is one epoch.
 2. Encode every seen sketch and every seen photo once with the final teacher.
    Report teacher seen retrieval before distillation. Keep the image and text
    features in memory and release the teacher.
@@ -28,12 +29,18 @@ and `photo` folders. With an existing checkout and extracted datasets, run
 !python -m pip --python /content/sbir-seen install -q -r requirements.txt
 ```
 
-Choose one dataset and one teacher per invocation.
+Choose one dataset and one teacher per invocation. Set `TEACHER_EPOCHS` to
+any positive integer. The example runs two teacher epochs, evaluates the
+teacher once at epoch 2 and uses those same features for student training.
+Teacher SGD keeps the configured learning rate and momentum state across
+epochs. `STUDENT_EPOCHS` controls student training independently.
 
 ```python
 %cd /content/KD-SBIR
 DATASET = "sketchy_2"
 TEACHER = "dfn5b_h14"
+TEACHER_EPOCHS = 2
+STUDENT_EPOCHS = 5
 ROOT = {
     "sketchy_1": "/content/sketchy/Sketchy",
     "sketchy_2": "/content/sketchy/Sketchy",
@@ -43,13 +50,13 @@ ROOT = {
 
 !/content/sbir-seen/bin/python -u -m src.train \
     --root {ROOT} --dataset {DATASET} --teacher {TEACHER} \
-    --teacher_pretrain_epochs 1 --teacher_pretrain_batch_size 64 \
+    --teacher_pretrain_epochs {TEACHER_EPOCHS} --teacher_pretrain_batch_size 64 \
     --teacher_n_ctx_visual 9 --teacher_prompt_depth 12 \
     --teacher_prompt_std 0.02 --teacher_prompt_seed 42 \
     --teacher_prompt_lr 0.03 --teacher_momentum 0.9 --teacher_weight_decay 0.001 \
     --teacher_prompt_gradient_checkpointing \
     --lambda_teacher_retrieval 1.5 --teacher_triplet_margin 0.3 \
-    --backbone ViT-B/32 --epochs 5 --batch_size 64 \
+    --backbone ViT-B/32 --epochs {STUDENT_EPOCHS} --batch_size 64 \
     --n_ctx_visual 3 --prompt_depth 12 \
     --lr 0.11 --momentum 0.95 --weight_decay 1e-4 \
     --lambda_domain 2 --lambda_modality 2 --kd_temperature 0.07 \
@@ -103,7 +110,9 @@ Each run creates a timestamped directory under `--output_dir`. Both
 every student epoch. Rows give the stage, epoch, dataset, teacher, student,
 seen image counts, mAP, precision and their cutoffs. Scores are fractions
 between 0 and 1. JSON also contains the selected settings, class names,
-teacher training statistics and completion flag.
+teacher training statistics and completion flag. The teacher row always
+uses the final epoch number. `teacher_training.history` contains training
+losses for each teacher epoch. Only the final teacher is evaluated for retrieval.
 
 The runner creates no model checkpoints, TensorBoard logs or persistent
 teacher feature files. A new run always repeats teacher prompt training.

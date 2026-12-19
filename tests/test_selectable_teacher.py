@@ -30,7 +30,10 @@ class SelectableTeacherTests(unittest.TestCase):
 
     def test_training_is_always_fresh(self):
         self.assertEqual((self.args().dataset, self.args().epochs), ("sketchy_2", 5))
-        for options in (["--teacher_pretrain_epochs", "0"], ["--teacher_pretrain_epochs", "2"],
+        for key in TEACHERS:
+            args = self.args("--teacher", key, "--teacher_pretrain_epochs", "2")
+            self.assertEqual((args.teacher, args.teacher_pretrain_epochs, args.epochs), (key, 2, 5))
+        for options in (["--teacher_pretrain_epochs", "0"], ["--teacher_pretrain_epochs", "-1"],
                         ["--teacher_cache_path", "old.pt"], ["--ckpt_path", "resume.ckpt"]):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 self.args(*options)

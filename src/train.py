@@ -226,8 +226,8 @@ def parse_args(argv=None):
         help="SGD weight decay for teacher prompt pretraining.",
     )
     parser.add_argument(
-        "--teacher_pretrain_epochs", type=int, choices=[1], default=1,
-        help="This experiment always trains teacher prompts for one epoch.",
+        "--teacher_pretrain_epochs", type=int, default=1,
+        help="Number of teacher epochs. Only the final epoch is evaluated and used for KD.",
     )
     parser.add_argument(
         "--teacher_pretrain_batch_size",
@@ -323,6 +323,8 @@ def parse_args(argv=None):
         parser.error("--teacher_momentum must be non-negative.")
     if args.teacher_weight_decay < 0:
         parser.error("--teacher_weight_decay must be non-negative.")
+    if args.teacher_pretrain_epochs < 1:
+        parser.error("--teacher_pretrain_epochs must be at least 1.")
     if args.teacher_pretrain_batch_size < 2:
         parser.error("--teacher_pretrain_batch_size must be at least 2.")
     if args.lambda_domain < 0:
@@ -347,7 +349,9 @@ def main(argv=None):
     report = SeenReport(args, data)
     print(f"[Seen] {args.dataset} | {len(data.all_categories)} classes | "
           f"{len(data)} sketches | {len(data.all_photo_paths)} photos", flush=True)
-    print(f"[Run] {args.teacher} for 1 epoch, then {args.backbone} for {args.epochs} epochs")
+    print(f"[Run] teacher={args.teacher}, epochs={args.teacher_pretrain_epochs}, "
+          f"validation=last | student={args.backbone}, epochs={args.epochs}, validation=every epoch",
+          flush=True)
     trainer = Trainer(
         accelerator="gpu", devices=1, max_epochs=args.epochs,
         benchmark=False, deterministic=True, logger=False, enable_checkpointing=False,
@@ -356,9 +360,7 @@ def main(argv=None):
         callbacks=[TQDMProgressBar(refresh_rate=20)] if args.progress else [],
     )
     model = ZS_SBIR(args, data.all_categories, report)
-    stats = model.model.prepare_teacher(data)
-    report.record("teacher", 1, data.teacher_sketch_features, data.teacher_photo_features,
-                  torch.device("cuda"), training=stats)
+    model.prepare_teacher(data)
     print("[Student] Starting distillation with in-memory teacher features", flush=True)
     trainer.fit(model, train, [sketches, photos])
     print(f"Results saved in {report.directory}", flush=True)

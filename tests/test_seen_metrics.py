@@ -29,6 +29,7 @@ class SeenMetricsTests(unittest.TestCase):
                     for i in range(2):
                         Image.new("RGB", (16, 16), color).save(folder / f"{i}.png")
             args = parse_args(["--root", tmp, "--output_dir", tmp, "--workers", "0",
+                               "--teacher_pretrain_epochs", "2", "--teacher", "openai_b32",
                                "--teacher_pretrain_batch_size", "4", "--batch_size", "4",
                                "--teacher_prompt_depth", "2", "--test_batch_size", "3",
                                "--max_size", "16", "--epochs", "1", "--no_progress"])
@@ -44,19 +45,26 @@ class SeenMetricsTests(unittest.TestCase):
             with patch("src.model._load_clip_model", return_value=student), \
                     patch("src.model._load_teacher", return_value=teacher):
                 model = ZS_SBIR(args, data.all_categories, report)
-            stats = model.model.prepare_teacher(data)
-            self.assertEqual(stats["steps"], 1)
+            model.prepare_teacher(data)
+            stats = report.teacher_training
+            self.assertEqual([entry["epoch"] for entry in stats["history"]], [1, 2])
+            self.assertEqual(stats["total_steps"], 2)
+            self.assertEqual([(r["teacher"], r["epoch"]) for r in report.rows], [("openai_b32", 2)])
             self.assertIsNone(model.model._teacher)
             self.assertIsNone(model.model.teacher_prompts)
-            report.record("teacher", 1, data.teacher_sketch_features, data.teacher_photo_features,
-                          "cpu", training=stats)
             initial = model.model.sketch_visual_prompt.ctx.detach().clone()
             trainer = Trainer(accelerator="cpu", devices=1, max_epochs=1, num_sanity_val_steps=0,
                               enable_checkpointing=False, logger=False, enable_progress_bar=False,
                               enable_model_summary=False)
             trainer.fit(model, train, [sk, ph])
             self.assertFalse(torch.equal(initial, model.model.sketch_visual_prompt.ctx))
-            self.assertEqual([row["stage"] for row in report.rows], ["teacher", "student"])
+            self.assertEqual([(r["stage"], r["epoch"]) for r in report.rows],
+                             [("teacher", 2), ("student", 1)])
+            with (report.directory / "metrics.csv").open() as stream:
+                self.assertEqual([r["epoch"] for r in csv.DictReader(stream)], ["2", "1"])
+            saved = json.loads((report.directory / "metrics.json").read_text())
+            self.assertTrue(saved["complete"])
+            self.assertEqual(saved["teacher_training"]["epoch"], 2)
 
     def test_cutoffs_match_torchmetrics_across_chunks(self):
         rng = torch.Generator().manual_seed(53)
