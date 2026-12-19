@@ -5,7 +5,10 @@ import os
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
 import argparse
+import json
+from pathlib import Path
 import random
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 import torch
@@ -13,6 +16,7 @@ from torch.utils.data import DataLoader
 from pytorch_lightning import Trainer
 from pytorch_lightning.callbacks import ModelCheckpoint, TQDMProgressBar
 from pytorch_lightning.loggers import TensorBoardLogger
+from pytorch_lightning.plugins.io import TorchCheckpointIO
 
 from src.dataset import (
     CrossDatasetValidDataset,
@@ -111,7 +115,7 @@ def get_loaders(args):
         batch_size=args.batch_size,
         shuffle=False,
         sampler=WorkerInvariantSampler(train_dataset, args.seed),
-        drop_last=True,  # RKD requires complete batches with at least two samples.
+        drop_last=True,
         generator=torch.Generator().manual_seed(args.seed),
         **loader_kwargs,
     )
@@ -154,8 +158,12 @@ def get_loaders(args):
     )
 
 
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Train on source, evaluate once on target.")
+    parser.add_argument(
+        "--mode", choices=("onehot", "kd"), default="onehot",
+        help="onehot uses paired photos and class labels (default). kd uses DFN5B.",
+    )
     parser.add_argument(
         "--root",
         type=str,
@@ -206,7 +214,7 @@ if __name__ == "__main__":
         default=3,
         help=(
             "Number of independent random deep visual-prompt tokens per "
-            "modality; 0 disables visual prompts."
+            "modality."
         ),
     )
     parser.add_argument(
@@ -375,7 +383,7 @@ if __name__ == "__main__":
         "--lambda_domain",
         type=float,
         default=2.0,
-        help="Weight for sketch-photo domain distillation.",
+        help="Weight for sketch-to-photo CE or KD.",
     )
     parser.add_argument(
         "--kd_temperature",
@@ -389,7 +397,7 @@ if __name__ == "__main__":
         default=2.0,
         help=(
             "Shared weight for the sum of photo-text and sketch-text "
-            "modality distillation losses."
+            "CE or KD losses."
         ),
     )
     parser.add_argument(
@@ -413,10 +421,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--exp_name",
         type=str,
-        default="teacher_visual_student_visual_only",
+        default=None,
     )
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if not args.exp_name:
+        args.exp_name = f"across_{args.mode}_{args.dataset}_to_{args.target_dataset}"
     if os.path.abspath(args.root) == os.path.abspath(args.target_root):
         parser.error("--root and --target_root must identify different datasets.")
     if args.dataset == args.target_dataset:
@@ -429,36 +439,49 @@ if __name__ == "__main__":
         args.photo_text_kd_temperature = args.image_text_kd_temperature
     if args.sketch_text_kd_temperature is None:
         args.sketch_text_kd_temperature = args.image_text_kd_temperature
-    if args.n_ctx_visual < 0:
-        parser.error("--n_ctx_visual must be greater than or equal to 0.")
+    if args.n_ctx_visual < 1:
+        parser.error("--n_ctx_visual must be positive to train the visual prompts.")
+    if args.batch_size < 2 or args.test_batch_size < 1 or args.epochs < 1 or args.workers < 0:
+        parser.error("Need batch_size >= 2, positive test_batch_size and epochs, and workers >= 0.")
+    if args.kd_temperature <= 0:
+        parser.error("--kd_temperature must be greater than 0.")
+    if args.lambda_domain == 0 and args.lambda_modality == 0:
+        parser.error("Enable at least one objective.")
     if args.prompt_depth < 1:
         parser.error("--prompt_depth must be greater than or equal to 1.")
     if args.momentum < 0:
         parser.error("--momentum must be non-negative.")
     if args.weight_decay < 0:
         parser.error("--weight_decay must be non-negative.")
-    if args.teacher_n_ctx_visual < 1 and args.teacher_pretrain_epochs > 0:
-        parser.error(
-            "--teacher_n_ctx_visual must be at least 1 when teacher prompts train."
-        )
-    if args.teacher_prompt_depth == 0 or args.teacher_prompt_depth < -1:
-        parser.error("--teacher_prompt_depth must be -1 or greater than 0.")
-    if args.teacher_prompt_std <= 0:
-        parser.error("--teacher_prompt_std must be greater than 0.")
-    if args.teacher_prompt_lr <= 0:
-        parser.error("--teacher_prompt_lr must be greater than 0.")
-    if args.teacher_momentum < 0:
-        parser.error("--teacher_momentum must be non-negative.")
-    if args.teacher_weight_decay < 0:
-        parser.error("--teacher_weight_decay must be non-negative.")
-    if args.teacher_pretrain_epochs < 0:
-        parser.error("--teacher_pretrain_epochs must be non-negative.")
-    if args.teacher_pretrain_batch_size < 2:
-        parser.error("--teacher_pretrain_batch_size must be at least 2.")
-    if args.teacher_scheduler_step_size < 1:
-        parser.error("--teacher_scheduler_step_size must be at least 1.")
-    if args.teacher_scheduler_gamma <= 0:
-        parser.error("--teacher_scheduler_gamma must be greater than 0.")
+    if args.mode == "onehot":
+        # Older KD command lines can be reused without consulting teacher caches.
+        args.teacher_pretrain_epochs = 0
+        args.teacher_cache_path = ""
+        args.teacher_cache_dir = ""
+        args.rebuild_teacher_cache = False
+    else:
+        if args.teacher_n_ctx_visual < 1 and args.teacher_pretrain_epochs > 0:
+            parser.error(
+                "--teacher_n_ctx_visual must be at least 1 when teacher prompts train."
+            )
+        if args.teacher_prompt_depth == 0 or args.teacher_prompt_depth < -1:
+            parser.error("--teacher_prompt_depth must be -1 or greater than 0.")
+        if args.teacher_prompt_std <= 0:
+            parser.error("--teacher_prompt_std must be greater than 0.")
+        if args.teacher_prompt_lr <= 0:
+            parser.error("--teacher_prompt_lr must be greater than 0.")
+        if args.teacher_momentum < 0:
+            parser.error("--teacher_momentum must be non-negative.")
+        if args.teacher_weight_decay < 0:
+            parser.error("--teacher_weight_decay must be non-negative.")
+        if args.teacher_pretrain_epochs < 0:
+            parser.error("--teacher_pretrain_epochs must be non-negative.")
+        if args.teacher_pretrain_batch_size < 2:
+            parser.error("--teacher_pretrain_batch_size must be at least 2.")
+        if args.teacher_scheduler_step_size < 1:
+            parser.error("--teacher_scheduler_step_size must be at least 1.")
+        if args.teacher_scheduler_gamma <= 0:
+            parser.error("--teacher_scheduler_gamma must be greater than 0.")
     if args.lambda_domain < 0:
         parser.error("--lambda_domain must be non-negative.")
     if args.lambda_modality < 0:
@@ -469,28 +492,14 @@ if __name__ == "__main__":
         parser.error("--photo_text_kd_temperature must be greater than 0.")
     if args.sketch_text_kd_temperature <= 0:
         parser.error("--sketch_text_kd_temperature must be greater than 0.")
-    logger = TensorBoardLogger("tb_logs", name=args.exp_name)
+    return args
 
-    checkpoint_callback = ModelCheckpoint(
-        monitor="precision",
-        dirpath=f"saved_models/{args.exp_name}",
-        filename="{epoch:02d}-{precision:.4f}",
-        save_top_k=1,
-        mode="max",
-        save_last=True,
-    )
 
-    (
-        train_loader,
-        source_val_sketch_loader,
-        source_val_photo_loader,
-        target_val_sketch_loader,
-        target_val_photo_loader,
-    ) = get_loaders(args)
+def configure_teacher_cache(args, train_dataset):
     if not args.teacher_cache_path and args.teacher_pretrain_epochs > 0:
         args.teacher_cache_path = default_teacher_cache_path(
             args,
-            train_loader.dataset,
+            train_dataset,
         )
         print(f"[Teacher Cache] automatic path: {args.teacher_cache_path}")
 
@@ -502,17 +511,67 @@ if __name__ == "__main__":
         and (args.rebuild_teacher_cache or not cache_exists)
         and args.teacher_pretrain_epochs == 0
     ):
-        parser.error(
+        raise ValueError(
             "Creating a persistent teacher cache requires "
             "--teacher_pretrain_epochs greater than 0."
         )
     if args.rebuild_teacher_cache and not args.teacher_cache_path:
-        parser.error(
+        raise ValueError(
             "--rebuild_teacher_cache requires --teacher_cache_path or "
             "--teacher_pretrain_epochs greater than 0."
         )
-    progress_bar = TQDMProgressBar(refresh_rate=20)
 
+
+class LocalCheckpointIO(TorchCheckpointIO):
+    """Write full CLIP checkpoints without an extra in-memory copy."""
+
+    def save_checkpoint(self, checkpoint, path, storage_options=None):
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temp = Path(stream.name)
+        try:
+            torch.save(checkpoint, temp)
+            temp.replace(target)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def checkpoint_callbacks(directory):
+    best = ModelCheckpoint(
+        monitor="precision", dirpath=directory, filename="{epoch:02d}-{precision:.4f}",
+        save_top_k=1, mode="max",
+    )
+    # A monitored callback may skip save_last on ties or regressions. Without
+    # a monitor, Lightning keeps the latest epoch in best_model_path.
+    last = ModelCheckpoint(
+        monitor=None, dirpath=directory, filename="last",
+        save_top_k=1, every_n_epochs=1, save_on_train_epoch_end=True,
+    )
+    return best, last
+
+
+def run(args):
+    print(f"[Across] mode={args.mode}, student={args.backbone}, epochs={args.epochs}", flush=True)
+    logger = TensorBoardLogger("tb_logs", name=args.exp_name)
+    best, last = checkpoint_callbacks(f"saved_models/{args.exp_name}")
+    (
+        train_loader,
+        source_val_sketch_loader,
+        source_val_photo_loader,
+        target_val_sketch_loader,
+        target_val_photo_loader,
+    ) = get_loaders(args)
+    if not len(train_loader):
+        raise ValueError("No complete source batches. Check --root and --batch_size.")
+    if not len(source_val_sketch_loader) or not len(source_val_photo_loader):
+        raise ValueError("Source validation requires both unseen sketches and photos.")
+    if args.mode == "kd":
+        configure_teacher_cache(args, train_loader.dataset)
+
+    callbacks = [best, last]
+    if args.progress:
+        callbacks.append(TQDMProgressBar(refresh_rate=20))
     trainer = Trainer(
         accelerator="gpu",
         devices=1,
@@ -523,7 +582,8 @@ if __name__ == "__main__":
         logger=logger,
         check_val_every_n_epoch=1,
         enable_progress_bar=args.progress,
-        callbacks=[checkpoint_callback, progress_bar],
+        callbacks=callbacks,
+        plugins=[LocalCheckpointIO()],
     )
 
     model = ZS_SBIR(args=args, classnames=train_loader.dataset.all_categories)
@@ -532,14 +592,15 @@ if __name__ == "__main__":
         ckpt = torch.load(args.ckpt_path, map_location="cpu")
         model.load_state_dict(ckpt["state_dict"], strict=False)
 
-    model.cache_teacher_features(
-        train_loader.dataset,
-        source_val_sketch_loader,
-        source_val_photo_loader,
-        batch_size=args.teacher_pretrain_batch_size,
-        workers=args.workers,
-        show_progress=args.progress,
-    )
+    if args.mode == "kd":
+        model.cache_teacher_features(
+            train_loader.dataset,
+            source_val_sketch_loader,
+            source_val_photo_loader,
+            batch_size=args.teacher_pretrain_batch_size,
+            workers=args.workers,
+            show_progress=args.progress,
+        )
 
     # Source validation controls teacher and student checkpoint selection.
     # Target images never participate in training or model selection.
@@ -549,24 +610,43 @@ if __name__ == "__main__":
         [source_val_sketch_loader, source_val_photo_loader],
     )
 
-    best_path = checkpoint_callback.best_model_path
-    if best_path:
-        checkpoint = torch.load(
-            best_path,
-            map_location="cpu",
-            weights_only=False,
-        )
-        model.load_state_dict(checkpoint["state_dict"], strict=True)
-        print(f"[Cross-Dataset] loaded source-selected checkpoint: {best_path}")
-    else:
-        print("[Cross-Dataset] no best checkpoint found; evaluating final state.")
-
-    # Any non-standard dataset key selects mAP@all/P@100 in _retrieval_metrics.
-    # This assignment happens only after all source-side training/selection.
-    args.dataset = f"cross_{args.target_dataset}"
-    print("[Cross-Dataset] final target evaluation (mAP@all, P@100)")
+    # Evaluate the source winner exactly once. Target P@100 is never used to
+    # rank epochs, even when the target has its own in-domain cutoff.
+    if not best.best_model_path:
+        raise RuntimeError("No student checkpoint selected on the source split.")
+    checkpoint = torch.load(
+        best.best_model_path, map_location="cpu", weights_only=True, mmap=True
+    )
+    model.load_state_dict(checkpoint["state_dict"], strict=True)
+    source_epoch = checkpoint["epoch"] + 1
+    del checkpoint
+    print(f"[Across] source checkpoint (epoch {source_epoch}): {best.best_model_path}")
+    model.evaluating_target = True
     trainer.validate(
         model,
         dataloaders=[target_val_sketch_loader, target_val_photo_loader],
         verbose=False,
     )
+    # Lightning returns one entry per loader. These are joint retrieval scores.
+    scores = trainer.callback_metrics
+    report = {
+        "mode": args.mode,
+        "student": args.backbone,
+        "source": args.dataset,
+        "target": args.target_dataset,
+        "target_classes": target_val_sketch_loader.dataset.classes,
+        "source_best_epoch": source_epoch,
+        "source_best_precision": best.best_model_score.item(),
+        "source_best_checkpoint": best.best_model_path,
+        "source_last_checkpoint": last.best_model_path,
+        "target_mAP@all": scores["mAP"].item(),
+        "target_P@100": scores["precision"].item(),
+    }
+    output = Path(best.best_model_path).with_suffix(".target.json")
+    output.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+    print(f"[Across] results: {output}")
+    return report
+
+
+if __name__ == "__main__":
+    run(parse_args())

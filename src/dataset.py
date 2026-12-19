@@ -1,5 +1,4 @@
 import os
-import glob
 import hashlib
 import re
 import numpy as np
@@ -46,6 +45,17 @@ def normal_transform(size=224):
     ])
 
 
+def image_paths(root, mode, category):
+    # Some class folders also contain subdirectories such as _contact_sheets.
+    directory = os.path.join(root, mode, category)
+    if not os.path.isdir(directory):
+        return []
+    extensions = Image.registered_extensions()
+    with os.scandir(directory) as entries:
+        return sorted(e.path for e in entries if e.is_file() and not e.name.startswith(".")
+                      and os.path.splitext(e.name)[1].lower() in extensions)
+
+
 class TrainDataset(torch.utils.data.Dataset):
     def __init__(self, args):
         self.seed = args.seed
@@ -54,26 +64,30 @@ class TrainDataset(torch.utils.data.Dataset):
 
         sketch_root = os.path.join(args.root, "sketch")
         excluded = set(UNSEEN_CLASSES[args.dataset]) | {".ipynb_checkpoints"}
-        self.all_categories = sorted(set(os.listdir(sketch_root)) - excluded)
+        with os.scandir(sketch_root) as entries:
+            self.all_categories = sorted(
+                e.name for e in entries if e.is_dir() and e.name not in excluded
+            )
         self.category_to_label = {
             category: label for label, category in enumerate(self.all_categories)
         }
         self.all_sketches_path = []
         self.all_photos_path = {}
+        self.onehot = args.mode == "onehot"
         self.all_photo_paths = []
         self.photo_path_to_index = {}
         self.teacher_sketch_features = None
         self.teacher_photo_features = None
 
         for category in self.all_categories:
-            sketch_paths = sorted(
-                glob.glob(os.path.join(args.root, "sketch", category, "*"))
-            )
-            photo_paths = sorted(
-                glob.glob(os.path.join(args.root, "photo", category, "*"))
-            )
+            sketch_paths = image_paths(args.root, "sketch", category)
+            photo_paths = image_paths(args.root, "photo", category)
+            if not sketch_paths or not photo_paths:
+                raise ValueError(f"Missing sketches or photos for seen class {category!r}")
             self.all_sketches_path.extend(sketch_paths)
             self.all_photos_path[category] = photo_paths
+            if self.onehot:
+                continue
             for path in photo_paths:
                 self.photo_path_to_index[path] = len(self.all_photo_paths)
                 self.all_photo_paths.append(path)
@@ -107,6 +121,9 @@ class TrainDataset(torch.utils.data.Dataset):
         img_data = load_image(img_path, self.max_size)
         sk_tensor = self.normal_transform(sk_data)
         img_tensor = self.normal_transform(img_data)
+
+        if self.onehot:
+            return img_tensor, sk_tensor, self.category_to_label[category]
 
         if self.teacher_sketch_features is None:
             teacher_sketch_feature = torch.empty(0)
@@ -149,10 +166,7 @@ class ValidDataset(torch.utils.data.Dataset):
 
         unseen_paths = []
         for category in self.unseen_classes:
-            paths = glob.glob(
-                os.path.join(args.root, mode, category, "*")
-            )
-            unseen_paths.extend(sorted(paths))
+            unseen_paths.extend(image_paths(args.root, mode, category))
 
         self.paths = unseen_paths
 
@@ -202,8 +216,7 @@ class CrossDatasetValidDataset(torch.utils.data.Dataset):
         self.paths = []
         missing = []
         for category in self.classes:
-            category_dir = os.path.join(root, mode, category)
-            paths = sorted(glob.glob(os.path.join(category_dir, "*")))
+            paths = image_paths(root, mode, category)
             if not paths:
                 missing.append(category)
             self.paths.extend(paths)

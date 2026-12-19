@@ -12,7 +12,6 @@ from torchmetrics.functional.retrieval import (
     retrieval_average_precision,
     retrieval_precision,
 )
-import open_clip
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
@@ -24,8 +23,9 @@ from src.dataset import (
 )
 from src.losses import (
     batch_hard_teacher_triplet_loss,
-    loss_fn,
+    loss_fn as kd_loss_fn,
 )
+from src.onehot import loss_fn as onehot_loss_fn
 from src.teacher_prompts import build_teacher_prompt_controller
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -209,6 +209,8 @@ def _load_teacher(args):
     ):
         return None
 
+    import open_clip
+
     print(f"[Teacher] Loading {DFN5B_MODEL} in FP16...")
     teacher = open_clip.create_model(
         DFN5B_MODEL,
@@ -272,6 +274,7 @@ class CustomCLIP(nn.Module):
     ):
         super().__init__()
         self.cfg = cfg
+        self.onehot = cfg.mode == "onehot"
         freeze_clip(clip_model)
         self.clip_model = clip_model
         self.dtype = clip_model.dtype
@@ -329,9 +332,11 @@ class CustomCLIP(nn.Module):
         # The pretrained teacher is reloaded when needed and must not be saved
         # inside every student checkpoint.
         object.__setattr__(self, "_teacher", teacher)
-        self.persistent_teacher_cache = _persistent_teacher_cache_available(cfg)
+        self.persistent_teacher_cache = (
+            not self.onehot and _persistent_teacher_cache_available(cfg)
+        )
         self.teacher_active = teacher is not None or self.persistent_teacher_cache
-        self.teacher_prompts = _build_teacher_prompts(cfg, teacher)
+        self.teacher_prompts = None if self.onehot else _build_teacher_prompts(cfg, teacher)
 
         self.register_buffer("_teacher_sketch_text", None, persistent=False)
         self.register_buffer("_teacher_photo_text", None, persistent=False)
@@ -342,13 +347,14 @@ class CustomCLIP(nn.Module):
             f"n_ctx_visual={cfg.n_ctx_visual}, "
             f"prompt_depth={prompt_depth}"
         )
+        objective = "one-hot CE" if self.onehot else "KD"
         print(
-            "[Domain KD] sketch-photo branch -> "
-            f"active={self.teacher_active}, lambda={cfg.lambda_domain}, "
+            f"[Domain {objective}] sketch-photo branch -> "
+            f"active={cfg.lambda_domain > 0}, lambda={cfg.lambda_domain}, "
             f"temperature={cfg.kd_temperature}"
         )
         print(
-            "[Modality KD] photo-text + sketch-text -> "
+            f"[Modality {objective}] photo-text + sketch-text -> "
             f"lambda={cfg.lambda_modality}, "
             f"photo_temperature={cfg.photo_text_kd_temperature}, "
             f"sketch_temperature={cfg.sketch_text_kd_temperature}"
@@ -854,13 +860,10 @@ class CustomCLIP(nn.Module):
         return features / features.norm(dim=-1, keepdim=True)
 
     def forward(self, x):
-        (
-            photo_tensor,
-            sk_tensor,
-            teacher_photo_base,
-            teacher_sketch_base,
-            _label,
-        ) = x
+        if self.onehot:
+            photo_tensor, sk_tensor, labels = x
+        else:
+            photo_tensor, sk_tensor, teacher_photo_base, teacher_sketch_base, _ = x
         photo_features = self.encode_student_image(photo_tensor, "photo")
         sketch_features = self.encode_student_image(sk_tensor, "sketch")
         student_photo_text = (
@@ -873,6 +876,12 @@ class CustomCLIP(nn.Module):
             if self.sketch_text_active
             else None
         )
+        if self.onehot:
+            return (
+                photo_features, sketch_features, student_sketch_text,
+                student_photo_text, labels,
+            )
+
         teacher_photo_features = photo_features.detach()
         teacher_sketch_features = sketch_features.detach()
         teacher_sketch_text = None
@@ -905,12 +914,14 @@ class ZS_SBIR(pl.LightningModule):
     def __init__(self, args, classnames):
         super().__init__()
         self.args = args
+        self.save_hyperparameters(vars(args), logger=False)
         clip_model = _load_clip_model(args.backbone)
 
         self.distance_fn = lambda x, y: F.cosine_similarity(x, y)
         self.best_precision = 0.0
 
-        teacher = _load_teacher(args)
+        self.evaluating_target = False
+        teacher = _load_teacher(args) if args.mode == "kd" else None
         self.model = CustomCLIP(
             cfg=args,
             clip_model=clip_model,
@@ -939,6 +950,10 @@ class ZS_SBIR(pl.LightningModule):
             show_progress,
         )
         
+    def on_save_checkpoint(self, checkpoint):
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
     def configure_optimizers(self):
         student_params = [
             parameter
@@ -985,12 +1000,13 @@ class ZS_SBIR(pl.LightningModule):
     
     def training_step(self, batch, batch_idx):
         features = self(batch)
-        loss, loss_dict = loss_fn(self.args, features)
+        if self.model.onehot:
+            loss, loss_dict = onehot_loss_fn(self.args, features)
+            bar_names = {"domain_ce": "DOMAIN", "modality_ce": "MODALITY"}
+        else:
+            loss, loss_dict = kd_loss_fn(self.args, features)
+            bar_names = {"domain_kd": "DOMAIN", "modality_kd": "MODALITY"}
         self.log('train_loss', loss, on_step=False, on_epoch=True)
-        bar_names = {
-            "domain_kd": "DOMAIN",
-            "modality_kd": "MODALITY",
-        }
         for key, bar_name in bar_names.items():
             self.log(
                 bar_name,
@@ -1029,29 +1045,24 @@ class ZS_SBIR(pl.LightningModule):
             gallery_features,
             sketch_labels,
             photo_labels,
-            self.args.dataset,
+            "cross_dataset" if self.evaluating_target else self.args.dataset,
         )
         self.log("mAP", mAP, on_step=False, on_epoch=True)
         self.log("precision", precision, on_step=False, on_epoch=True)
-        if self.global_step > 0:
-            self.best_precision = max(
-                self.best_precision,
-                precision.item(),
-            )
-
-        if map_k:
+        if self.evaluating_target:
             print(
-                f"mAP@{map_k}: {mAP.item()}, P@{p_k}: {precision}, "
-                f"Best P@{p_k}: {self.best_precision}"
+                f"[Target {self.args.target_dataset}] mAP@all={mAP.item():.4%}, "
+                f"P@100={precision.item():.4%}"
             )
-        else:
+        elif not self.trainer.sanity_checking:
+            self.best_precision = max(self.best_precision, precision.item())
             print(
-                f"mAP@all: {mAP.item()}, P@{p_k}: {precision}, "
-                f"Best P@{p_k}: {self.best_precision}"
+                f"[Source {self.args.dataset}] mAP@{map_k or 'all'}={mAP.item():.4%}, "
+                f"P@{p_k}={precision.item():.4%}, best P@{p_k}={self.best_precision:.4%}"
             )
-        train_loss = self.trainer.callback_metrics.get("train_loss")
-        if train_loss is not None:
-            print(f"Train loss (epoch avg): {train_loss.item():.6f}")
+            train_loss = self.trainer.callback_metrics.get("train_loss")
+            if train_loss is not None:
+                print(f"Train loss (epoch avg): {train_loss.item():.6f}")
 
         self.val_step_outputs_sk.clear()
         self.val_step_outputs_ph.clear()
