@@ -16,11 +16,14 @@ Enable a GPU and extract Sketchy so that `/content/sketchy/Sketchy` contains
 !git fetch origin
 !git switch experiment/sketchy2-inference-benchmark
 !git pull --ff-only origin experiment/sketchy2-inference-benchmark
-!python -m venv --system-site-packages /content/sbir-bench
-!/content/sbir-bench/bin/python -m pip install -q -r requirements-benchmark.txt
+!python -m venv --without-pip --system-site-packages /content/sbir-bench
+!python -m pip --python /content/sbir-bench install -r requirements-benchmark.txt
 ```
 
-The virtual environment uses Colab's PyTorch and Torchvision. Its Transformers
+These commands also work with a partially created environment after an
+`ensurepip` failure. They skip pip bootstrapping and use
+[Colab's pip to target the virtual environment](https://pip.pypa.io/en/stable/topics/python-option/).
+The environment inherits Colab's PyTorch and Torchvision. Its Transformers
 and Hugging Face Hub dependencies stay separate from the notebook kernel.
 
 ```python
