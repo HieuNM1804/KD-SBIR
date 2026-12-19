@@ -3,7 +3,7 @@
 Attach the online bundle, Sketchy, and the chosen target dataset first. Set
 ACROSS_TARGET_DATASET to ``tuberlin`` (default) or ``quickdraw`` before running
 this cell if desired. ACROSS_TARGET_ROOT can override automatic root discovery.
-This setup performs validation but deliberately runs no test suite.
+Use the same ACROSS_MODE as the online cell. The default is onehot.
 """
 
 from pathlib import Path
@@ -17,9 +17,9 @@ import sys
 
 
 EXPECTED_REPOSITORY = "https://github.com/HieuNM1804/KD-SBIR.git"
-EXPECTED_BRANCH = "experiment/across-dataset-sbir"
-EXPECTED_COMMIT = "670122186b6f0b3c559c6290637160f6b9ad6d3f"
-EXPECTED_BASE_COMMIT = "b2d50842f7831c9eb14f06ddb6cbe5bbd22255b6"
+EXPECTED_BRANCH = "experiment/across-dataset-onehot"
+EXPECTED_COMMIT = "ebed4f892a15a137a3d5de8b7de35152b50e0d99"
+EXPECTED_BASE_COMMIT = "4bd1ad88309bdd3bf7fb1bd39a8711ecaae78f82"
 EXPECTED_TASK = "across_dataset_zs_sbir"
 EXPECTED_ENTRYPOINT = "src.train"
 EXPECTED_PROTOCOL = "across_dataset_zs_sbir"
@@ -28,6 +28,9 @@ EXPECTED_TEACHER_REPOSITORY = "apple/DFN5B-CLIP-ViT-H-14"
 EXPECTED_TEACHER_REVISION = "11738501a1db6d5e0a3451a71ba100be02e577e6"
 EXPECTED_STUDENT_MODEL = "ViT-B/32"
 
+MODE = globals().get("ACROSS_MODE", "onehot")
+if MODE not in ("onehot", "kd"):
+    raise ValueError("ACROSS_MODE must be onehot or kd.")
 WORKING = Path("/kaggle/working")
 PROJECT = WORKING / "KD-SBIR"
 SKETCHY_ROOT = Path(
@@ -140,11 +143,11 @@ if TARGET_DATASET not in SUPPORTED_TARGETS:
 
 manifest_paths = []
 for pattern in (
-    "/kaggle/input/*/offline_bundle/bundle_manifest.json",
-    "/kaggle/input/*/*/offline_bundle/bundle_manifest.json",
-    "/kaggle/input/*/*/*/offline_bundle/bundle_manifest.json",
-    "/kaggle/input/*/*/*/*/offline_bundle/bundle_manifest.json",
-    "/kaggle/working/offline_bundle/bundle_manifest.json",
+    f"/kaggle/input/*/across_{MODE}_bundle/bundle_manifest.json",
+    f"/kaggle/input/*/*/across_{MODE}_bundle/bundle_manifest.json",
+    f"/kaggle/input/*/*/*/across_{MODE}_bundle/bundle_manifest.json",
+    f"/kaggle/input/*/*/*/*/across_{MODE}_bundle/bundle_manifest.json",
+    f"/kaggle/working/across_{MODE}_bundle/bundle_manifest.json",
 ):
     manifest_paths.extend(Path(path) for path in glob.glob(pattern))
 
@@ -169,9 +172,13 @@ for path in sorted(set(manifest_paths)):
         and manifest.get("entrypoint") == EXPECTED_ENTRYPOINT
         and manifest.get("evaluation_protocol") == EXPECTED_PROTOCOL
         and manifest.get("source_dataset") == EXPECTED_SOURCE_DATASET
-        and manifest.get("teacher_repository")
-        == EXPECTED_TEACHER_REPOSITORY
-        and manifest.get("teacher_revision") == EXPECTED_TEACHER_REVISION
+        and manifest.get("mode") == MODE
+        and (
+            MODE == "onehot" or (
+                manifest.get("teacher_repository") == EXPECTED_TEACHER_REPOSITORY
+                and manifest.get("teacher_revision") == EXPECTED_TEACHER_REVISION
+            )
+        )
         and manifest.get("student_model") == EXPECTED_STUDENT_MODEL
     ):
         matches.append((path.parent, manifest))
@@ -205,11 +212,12 @@ if (
 
 wheels = bundle / "wheels"
 source = bundle / "source" / "KD-SBIR"
-teacher_source = (
-    bundle
-    / "dfn5b_openclip"
-    / safe_filename(manifest["teacher_filename"])
-)
+if MODE == "kd":
+    teacher_source = (
+        bundle
+        / "dfn5b_openclip"
+        / safe_filename(manifest["teacher_filename"])
+    )
 student_source = (
     bundle / "clip_cache" / safe_filename(manifest["student_filename"])
 )
@@ -221,11 +229,11 @@ required = (
     source / "src" / "data_config.py",
     source / "src" / "dataset.py",
     source / "src" / "losses.py",
+    source / "src" / "onehot.py",
     source / "src" / "model.py",
     source / "src" / "teacher_prompts.py",
     source / "src" / "train.py",
     source / "tests" / "test_cross_dataset_protocol.py",
-    teacher_source,
     student_source,
 )
 missing = [str(path) for path in required if not path.exists()]
@@ -236,11 +244,12 @@ if missing:
 
 if not manifest.get("wheels"):
     raise RuntimeError("Bundle has an empty wheel manifest.")
-validate(
-    teacher_source,
-    manifest["teacher_size"],
-    manifest["teacher_sha256"],
-)
+if MODE == "kd":
+    validate(
+        teacher_source,
+        manifest["teacher_size"],
+        manifest["teacher_sha256"],
+    )
 validate(
     student_source,
     manifest["student_size"],
@@ -322,29 +331,30 @@ if student_target.exists() and sha256(student_target) != manifest["student_sha25
 if not student_target.exists():
     shutil.copy2(student_source, student_target)
 
-# Reconstruct the Hugging Face snapshot resolved by OpenCLIP's dfn5b tag.
-hf_home = WORKING / "huggingface_across"
-hf_hub = hf_home / "hub"
-teacher_cache = hf_hub / (
-    "models--" + manifest["teacher_repository"].replace("/", "--")
-)
-snapshot = teacher_cache / "snapshots" / manifest["teacher_revision"]
-snapshot.mkdir(parents=True, exist_ok=True)
-teacher_target = snapshot / manifest["teacher_filename"]
-if teacher_target.exists() and sha256(teacher_target) != manifest["teacher_sha256"]:
-    teacher_target.rename(next_backup(teacher_target))
-if not teacher_target.exists():
-    shutil.copy2(teacher_source, teacher_target)
-refs = teacher_cache / "refs"
-refs.mkdir(parents=True, exist_ok=True)
-(refs / "main").write_text(manifest["teacher_revision"], encoding="utf-8")
-no_exist = teacher_cache / ".no_exist" / manifest["teacher_revision"]
-no_exist.mkdir(parents=True, exist_ok=True)
-(no_exist / "open_clip_model.safetensors").touch()
+if MODE == "kd":
+    # Reconstruct the Hugging Face snapshot resolved by OpenCLIP's dfn5b tag.
+    hf_home = WORKING / "huggingface_across"
+    hf_hub = hf_home / "hub"
+    teacher_cache = hf_hub / (
+        "models--" + manifest["teacher_repository"].replace("/", "--")
+    )
+    snapshot = teacher_cache / "snapshots" / manifest["teacher_revision"]
+    snapshot.mkdir(parents=True, exist_ok=True)
+    teacher_target = snapshot / manifest["teacher_filename"]
+    if teacher_target.exists() and sha256(teacher_target) != manifest["teacher_sha256"]:
+        teacher_target.rename(next_backup(teacher_target))
+    if not teacher_target.exists():
+        shutil.copy2(teacher_source, teacher_target)
+    refs = teacher_cache / "refs"
+    refs.mkdir(parents=True, exist_ok=True)
+    (refs / "main").write_text(manifest["teacher_revision"], encoding="utf-8")
+    no_exist = teacher_cache / ".no_exist" / manifest["teacher_revision"]
+    no_exist.mkdir(parents=True, exist_ok=True)
+    (no_exist / "open_clip_model.safetensors").touch()
+
+    os.environ.update(HF_HOME=str(hf_home), HF_HUB_CACHE=str(hf_hub))
 
 os.environ.update(
-    HF_HOME=str(hf_home),
-    HF_HUB_CACHE=str(hf_hub),
     HF_HUB_OFFLINE="1",
     TRANSFORMERS_OFFLINE="1",
     HF_HUB_DISABLE_TELEMETRY="1",
@@ -368,23 +378,25 @@ if source_classes != target_classes:
         "Restored source class list differs from the bundle manifest."
     )
 
-# Verify both checkpoint resolvers without allocating the 632M-parameter
-# teacher or the student. This catches an incorrectly reconstructed cache.
+# Resolve only the checkpoints needed by this mode.
 resolver_code = f"""
 from pathlib import Path
-from huggingface_hub import hf_hub_download
 from clip import clip
+student = Path(clip.download_model({EXPECTED_STUDENT_MODEL!r}))
+assert student.resolve() == Path({str(student_target)!r}).resolve()
+print('Student checkpoint resolved:', student)
+"""
+if MODE == "kd":
+    resolver_code += f"""
+from huggingface_hub import hf_hub_download
 teacher = Path(hf_hub_download(
     repo_id={manifest['teacher_repository']!r},
     filename={manifest['teacher_filename']!r},
     revision={manifest['teacher_revision']!r},
     local_files_only=True,
 ))
-student = Path(clip.download_model({EXPECTED_STUDENT_MODEL!r}))
 assert teacher.resolve() == Path({str(teacher_target)!r}).resolve()
-assert student.resolve() == Path({str(student_target)!r}).resolve()
 print('Teacher checkpoint resolved:', teacher)
-print('Student checkpoint resolved:', student)
 """
 subprocess.run(
     [sys.executable, "-c", resolver_code],
@@ -400,26 +412,11 @@ subprocess.run(
     check=True,
 )
 
-exp_name = f"sketchy1_to_{TARGET_DATASET}"
+exp_name = f"across_{MODE}_sketchy_1_to_{TARGET_DATASET}"
 run_command = (
-    "!python -u -m src.train "
-    f"--root {SKETCHY_ROOT} "
-    "--dataset sketchy_1 "
-    f"--target_root {target_root} "
-    f"--target_dataset {TARGET_DATASET} "
-    "--epochs 1 --workers 8 --batch_size 64 --test_batch_size 1024 "
-    "--n_ctx_visual 3 --prompt_depth 12 "
-    "--lambda_domain 2 --lambda_modality 2 --kd_temperature 0.07 "
-    "--photo_text_kd_temperature 0.15 "
-    "--sketch_text_kd_temperature 0.02 "
-    "--lr 0.11 --momentum 0.95 --weight_decay 1e-4 "
-    "--teacher_pretrain_epochs 1 --teacher_pretrain_batch_size 64 "
-    "--teacher_n_ctx_visual 9 --teacher_prompt_depth 12 "
-    "--teacher_prompt_std 0.02 --teacher_prompt_lr 0.03 "
-    "--teacher_prompt_seed 42 --teacher_momentum 0.9 "
-    "--teacher_weight_decay 1e-3 --lambda_teacher_retrieval 1.5 "
-    "--teacher_triplet_margin 0.3 --seed 42 "
-    f"--exp_name {exp_name} --progress"
+    f'!python -u -m src.train --mode {MODE} --root "{SKETCHY_ROOT}" '
+    f'--dataset sketchy_1 --target_root "{target_root}" '
+    f'--target_dataset {TARGET_DATASET} --exp_name {exp_name} --progress'
 )
 
 print("=" * 72)
@@ -431,7 +428,9 @@ print("Target:", TARGET_DATASET, "at", target_root)
 print("Target classes:", len(target_classes), target_classes)
 print("Branch:", EXPECTED_BRANCH)
 print("Commit:", actual_commit)
-print("Teacher:", teacher_target)
+print("Mode:", MODE)
+if MODE == "kd":
+    print("Teacher:", teacher_target)
 print("Student:", student_target)
 print("Kaggle tests: skipped")
 print("Run:")

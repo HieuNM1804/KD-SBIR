@@ -2,7 +2,8 @@
 
 Run this file as one Internet-enabled Kaggle cell. Save a notebook version
 with output, then attach that output and the source/target datasets to the
-offline GPU notebook. The bundle supports both Sketchy-1 -> TU-Berlin and
+offline GPU notebook. Set ACROSS_MODE = "kd" to also download DFN5B.
+The default onehot bundle only needs ViT-B/32 and supports both Sketchy-1 -> TU-Berlin and
 Sketchy-1 -> QuickDraw; datasets are not copied into the bundle.
 """
 
@@ -13,19 +14,23 @@ import os
 import shutil
 import subprocess
 import sys
+from textwrap import dedent
 
 
+MODE = globals().get("ACROSS_MODE", "onehot")
+if MODE not in ("onehot", "kd"):
+    raise ValueError("ACROSS_MODE must be onehot or kd.")
 WORKING = Path("/kaggle/working")
-BUNDLE = WORKING / "offline_bundle"
+BUNDLE = WORKING / f"across_{MODE}_bundle"
 WHEELS = BUNDLE / "wheels"
 SOURCE = BUNDLE / "source"
 CLIP_CACHE = BUNDLE / "clip_cache"
 TEACHER_DIR = BUNDLE / "dfn5b_openclip"
 
 REPOSITORY = "https://github.com/HieuNM1804/KD-SBIR.git"
-BRANCH = "experiment/across-dataset-sbir"
-SOURCE_COMMIT = "670122186b6f0b3c559c6290637160f6b9ad6d3f"
-BASE_COMMIT = "b2d50842f7831c9eb14f06ddb6cbe5bbd22255b6"
+BRANCH = "experiment/across-dataset-onehot"
+SOURCE_COMMIT = "ebed4f892a15a137a3d5de8b7de35152b50e0d99"
+BASE_COMMIT = "4bd1ad88309bdd3bf7fb1bd39a8711ecaae78f82"
 TASK = "across_dataset_zs_sbir"
 ENTRYPOINT = "src.train"
 SOURCE_DATASET = "sketchy_1"
@@ -152,21 +157,24 @@ WORKING.mkdir(parents=True, exist_ok=True)
 os.chdir(WORKING)
 if BUNDLE.exists():
     shutil.rmtree(BUNDLE)
-for directory in (WHEELS, SOURCE, CLIP_CACHE, TEACHER_DIR):
+for directory in (WHEELS, SOURCE, CLIP_CACHE):
     directory.mkdir(parents=True, exist_ok=True)
 print("[1/7] Clean bundle created:", BUNDLE)
 
 roots = [
-    "open-clip-torch==3.2.0", "pytorch-lightning", "torchmetrics",
-    "lightning-utilities", "huggingface-hub", "ftfy", "regex", "tensorboard",
+    "pytorch-lightning", "torchmetrics",
+    "lightning-utilities", "ftfy", "regex", "tensorboard",
     "packaging", "tqdm", "numpy", "pillow", "matplotlib",
 ]
+if MODE == "kd":
+    roots.extend(["open-clip-torch==3.2.0", "huggingface-hub"])
+    TEACHER_DIR.mkdir(parents=True, exist_ok=True)
 run([sys.executable, "-m", "pip", "install", "-q", *roots])
 requirements_path = BUNDLE / "requirements.txt"
 wheel_inventories = download_runtime_wheels(
     roots, ("3.12", "3.13"), BUNDLE, WHEELS, run,
 )
-print("[2/6] Non-CUDA dependency wheels:", len(list(WHEELS.glob("*.whl"))))
+print("[2/7] Non-CUDA dependency wheels:", len(list(WHEELS.glob("*.whl"))))
 
 project = SOURCE / "KD-SBIR"
 run(
@@ -194,40 +202,41 @@ if actual_commit != SOURCE_COMMIT or merge_base != BASE_COMMIT or dirty:
     raise RuntimeError("Cloned source failed commit/base/clean-tree validation.")
 print("[4/7] Source commit:", actual_commit)
 
-download_env = os.environ.copy()
-for variable in (
-    "HF_HUB_OFFLINE",
-    "TRANSFORMERS_OFFLINE",
-    "HF_HUB_ENABLE_HF_TRANSFER",
-):
-    download_env.pop(variable, None)
-download_env["HF_HUB_DISABLE_XET"] = "1"
+if MODE == "kd":
+    download_env = os.environ.copy()
+    for variable in (
+        "HF_HUB_OFFLINE",
+        "TRANSFORMERS_OFFLINE",
+        "HF_HUB_ENABLE_HF_TRANSFER",
+    ):
+        download_env.pop(variable, None)
+    download_env["HF_HUB_DISABLE_XET"] = "1"
 
-teacher_code = f"""
-from huggingface_hub import hf_hub_download
-print(hf_hub_download(
-    repo_id={TEACHER_REPOSITORY!r},
-    filename={TEACHER_FILENAME!r},
-    revision={TEACHER_REVISION!r},
-    local_dir={str(TEACHER_DIR)!r},
-))
-"""
-run([sys.executable, "-c", teacher_code], env=download_env)
-teacher_target = TEACHER_DIR / TEACHER_FILENAME
-if teacher_target.is_symlink():
-    copied_teacher = TEACHER_DIR / (TEACHER_FILENAME + ".copy")
-    shutil.copyfile(teacher_target, copied_teacher)
-    teacher_target.unlink()
-    copied_teacher.replace(teacher_target)
-teacher_metadata = TEACHER_DIR / ".cache"
-if teacher_metadata.exists():
-    shutil.rmtree(teacher_metadata)
-teacher_sha256 = validate(teacher_target, expected_sha256=TEACHER_SHA256)
-print(
-    "[5/7] DFN5B downloaded:",
-    teacher_target,
-    f"({teacher_target.stat().st_size / 1024**3:.3f} GiB)",
-)
+    teacher_code = f"""
+    from huggingface_hub import hf_hub_download
+    print(hf_hub_download(
+        repo_id={TEACHER_REPOSITORY!r},
+        filename={TEACHER_FILENAME!r},
+        revision={TEACHER_REVISION!r},
+        local_dir={str(TEACHER_DIR)!r},
+    ))
+    """
+    run([sys.executable, "-c", dedent(teacher_code)], env=download_env)
+    teacher_target = TEACHER_DIR / TEACHER_FILENAME
+    if teacher_target.is_symlink():
+        copied_teacher = TEACHER_DIR / (TEACHER_FILENAME + ".copy")
+        shutil.copyfile(teacher_target, copied_teacher)
+        teacher_target.unlink()
+        copied_teacher.replace(teacher_target)
+    teacher_metadata = TEACHER_DIR / ".cache"
+    if teacher_metadata.exists():
+        shutil.rmtree(teacher_metadata)
+    teacher_sha256 = validate(teacher_target, expected_sha256=TEACHER_SHA256)
+    print(
+        "[5/7] DFN5B downloaded:",
+        teacher_target,
+        f"({teacher_target.stat().st_size / 1024**3:.3f} GiB)",
+    )
 
 # Use the repository's vendored OpenAI CLIP downloader, which is also what
 # src.model uses when it restores the ViT-B/32 student offline.
@@ -279,11 +288,11 @@ required_paths = (
     project / "src" / "data_config.py",
     project / "src" / "dataset.py",
     project / "src" / "losses.py",
+    project / "src" / "onehot.py",
     project / "src" / "model.py",
     project / "src" / "teacher_prompts.py",
     project / "src" / "train.py",
     project / "tests" / "test_cross_dataset_protocol.py",
-    teacher_target,
     student_target,
 )
 missing_paths = [str(path) for path in required_paths if not path.exists()]
@@ -304,8 +313,7 @@ manifest = {
     "runtime_requirements": roots,
     "wheel_python_targets": ["3.12", "3.13"],
     "wheel_inventories": wheel_inventories,
-    "teacher_triplet_direction": "sketch_to_photo",
-    "student_kd": "symmetric_kl",
+    "mode": MODE,
     "repository": REPOSITORY,
     "branch": BRANCH,
     "commit": actual_commit,
@@ -316,13 +324,6 @@ manifest = {
     "source_dataset": SOURCE_DATASET,
     "target_datasets": list(TARGET_DATASETS),
     "cross_dataset_classes": cross_classes,
-    "teacher_model": TEACHER_MODEL,
-    "teacher_pretrained": TEACHER_PRETRAINED,
-    "teacher_repository": TEACHER_REPOSITORY,
-    "teacher_revision": TEACHER_REVISION,
-    "teacher_filename": TEACHER_FILENAME,
-    "teacher_size": teacher_target.stat().st_size,
-    "teacher_sha256": teacher_sha256,
     "student_model": STUDENT_MODEL,
     "student_filename": STUDENT_FILENAME,
     "student_size": student_target.stat().st_size,
@@ -331,6 +332,18 @@ manifest = {
     "python_version": sys.version,
     "wheels": wheel_manifest,
 }
+if MODE == "kd":
+    manifest.update(
+        teacher_triplet_direction="sketch_to_photo",
+        student_kd="symmetric_kl",
+        teacher_model=TEACHER_MODEL,
+        teacher_pretrained=TEACHER_PRETRAINED,
+        teacher_repository=TEACHER_REPOSITORY,
+        teacher_revision=TEACHER_REVISION,
+        teacher_filename=TEACHER_FILENAME,
+        teacher_size=teacher_target.stat().st_size,
+        teacher_sha256=teacher_sha256,
+    )
 manifest_path = BUNDLE / "bundle_manifest.json"
 manifest_path.write_text(
     json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
@@ -349,7 +362,9 @@ print("Manifest:", manifest_path)
 print("Branch:", BRANCH)
 print("Pinned source commit:", actual_commit)
 print("Protocols:", {key: len(value) for key, value in cross_classes.items()})
-print("Teacher SHA256:", teacher_sha256)
+print("Mode:", MODE)
+if MODE == "kd":
+    print("Teacher SHA256:", teacher_sha256)
 print("Student SHA256:", student_sha256)
 print("Wheels:", len(wheel_manifest))
 print("Bundle size:", f"{bundle_size / 1024**3:.3f} GiB")
