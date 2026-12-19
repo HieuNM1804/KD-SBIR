@@ -1,4 +1,12 @@
-# KD-SBIR: Teacher Visual Prompts, Student Visual-Only Prompts
+# Sketchy-Ext-2 inference benchmark
+
+Run [the Colab benchmark](BENCHMARK.md) on branch
+`experiment/sketchy2-inference-benchmark`. One command measures CLIP-AT,
+SeCo-SBIR, DFN5B ViT-H/14 and the two prompted KD-SBIR students on the same
+device and photo gallery. A separate row measures SeCo with precomputed prompts.
+The benchmark does not start training.
+
+## Inherited KD-SBIR training notes from main
 
 ## One-way teacher triplet with symmetric student KD
 
