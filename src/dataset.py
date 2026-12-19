@@ -97,12 +97,8 @@ class TrainDataset(torch.utils.data.Dataset):
     def __len__(self):
         return len(self.all_sketches_path)
         
-    def __getitem__(self, sample_key):
-        if isinstance(sample_key, tuple):
-            epoch, index = sample_key
-        else:
-            epoch, index = 0, sample_key
-
+    def paired_photo_index(self, epoch, index):
+        """Use the same photo draw for training and comparisons of KD targets."""
         current_seed = sample_seed(self.seed, epoch, index)
         photo_rng = np.random.default_rng(current_seed)
         filepath = self.all_sketches_path[index]
@@ -110,6 +106,18 @@ class TrainDataset(torch.utils.data.Dataset):
 
         photo_paths = self.all_photos_path[category]
         img_path = photo_paths[photo_rng.integers(len(photo_paths))]
+        return self.photo_path_to_index[img_path]
+
+    def __getitem__(self, sample_key):
+        if isinstance(sample_key, tuple):
+            epoch, index = sample_key
+        else:
+            epoch, index = 0, sample_key
+
+        filepath = self.all_sketches_path[index]
+        category = filepath.split(os.path.sep)[-2]
+        photo_index = self.paired_photo_index(epoch, index)
+        img_path = self.all_photo_paths[photo_index]
 
         sk_data = load_image(filepath, self.max_size)
         img_data = load_image(img_path, self.max_size)
@@ -121,9 +129,7 @@ class TrainDataset(torch.utils.data.Dataset):
             teacher_photo_feature = torch.empty(0)
         else:
             teacher_sketch_feature = self.teacher_sketch_features[index]
-            teacher_photo_feature = self.teacher_photo_features[
-                self.photo_path_to_index[img_path]
-            ]
+            teacher_photo_feature = self.teacher_photo_features[photo_index]
 
         return (
             img_tensor,

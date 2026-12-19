@@ -1,10 +1,12 @@
 """Frozen teacher loading and visual prompt optimization for one epoch."""
 import torch
+from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
-from src.dataset import WorkerInvariantSampler
+from src.dataset import TeacherFeatureDataset, WorkerInvariantSampler
+from src.teacher_prompts import build_teacher_prompt_controller
 from src.losses import batch_hard_teacher_triplet_loss
 from src.teachers import TEACHERS
 
@@ -134,3 +136,76 @@ def train_teacher_epoch(cfg, teacher, prompts, train_dataset, workers, show_prog
     )
     return dict(epoch=1, steps=steps, skipped_single_class=skipped,
                 retrieval_loss=retrieval_total / steps)
+
+
+def build_prompts(args, teacher):
+    controller = build_teacher_prompt_controller(
+        teacher=teacher,
+        n_ctx=args.teacher_n_ctx_visual,
+        depth=args.teacher_prompt_depth,
+        std=args.teacher_prompt_std,
+        seed=args.teacher_prompt_seed,
+    )
+    print(
+        "[Teacher Prompt] initialized for teacher pretraining "
+        f"(n_ctx_visual={args.teacher_n_ctx_visual}, "
+        f"depth={controller.depth}, std={args.teacher_prompt_std}, "
+        f"trainable_params={controller.trainable_parameter_count():,})"
+    )
+    return controller
+
+
+@torch.no_grad()
+def encode_images(cfg, teacher, prompts, paths, modality):
+    teacher_parameter = teacher.visual.conv1.weight
+    teacher_device = teacher_parameter.device
+    teacher_dtype = teacher_parameter.dtype
+    dataset = TeacherFeatureDataset(paths, cfg.max_size)
+    loader = DataLoader(
+        dataset,
+        batch_size=cfg.test_batch_size,
+        shuffle=False,
+        num_workers=cfg.workers,
+        pin_memory=teacher_device.type == "cuda",
+        persistent_workers=False,
+        prefetch_factor=1 if cfg.workers > 0 else None,
+    )
+    output = torch.empty(
+        len(paths),
+        teacher.visual.output_dim,
+        dtype=torch.float16,
+    )
+    offset = 0
+    batches = tqdm(
+        loader,
+        desc=f"Teacher seen {modality}",
+        disable=not cfg.progress,
+    )
+    for images in batches:
+        images = images.to(
+            teacher_device, dtype=teacher_dtype, non_blocking=True
+        )
+        features = prompts(images, modality)
+        end = offset + len(features)
+        output[offset:end].copy_(features.to(dtype=torch.float16).cpu())
+        offset = end
+    return output
+
+
+@torch.no_grad()
+def encode_classes(teacher, classnames):
+    sketch_texts = [
+        f"a sketch of a {name.replace('_', ' ')}."
+        for name in classnames
+    ]
+    photo_texts = [
+        f"a photo of a {name.replace('_', ' ')}."
+        for name in classnames
+    ]
+    teacher_device = next(teacher.parameters()).device
+    tokens = teacher.text_tokenizer(
+        sketch_texts + photo_texts
+    ).to(teacher_device)
+    text_features = F.normalize(teacher.encode_text(tokens).float(), dim=-1)
+    class_count = len(classnames)
+    return text_features[:class_count], text_features[class_count:]

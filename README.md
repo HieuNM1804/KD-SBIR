@@ -1,6 +1,13 @@
-# KD-SBIR training-set retrieval
+# KD-SBIR teacher agreement
 
-Branch `experiment/teacher-seen-unseen` starts from `experiment/selectable-teacher`
+Use [the Colab cells in AGREEMENT.md](AGREEMENT.md) and
+`python -m src.teacher_agreement` for the five-teacher comparison.
+This command reads matching caches, trains missing teachers in memory,
+and writes pairwise CSV, JSON and heatmaps. It never starts a student.
+
+## Separate teacher and student training workflow
+
+The original branch `experiment/teacher-seen-unseen` starts from `experiment/selectable-teacher`
 at `bd6c988`. It evaluates **only seen classes**. Use the numbers to inspect fit
 on the training set. Zero-shot generalization requires a separate experiment.
 

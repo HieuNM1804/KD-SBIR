@@ -3,16 +3,15 @@ import torch.nn as nn
 import pytorch_lightning as pl
 from torch.nn import functional as F
 import open_clip
-from torch.utils.data import DataLoader
-from tqdm.auto import tqdm
 
 from clip import clip
 from clip.model import build_model
-from src.dataset import TeacherFeatureDataset
 from src.losses import loss_fn
-from src.teacher_prompts import build_teacher_prompt_controller
 from src.teachers import TEACHERS
-from src.teacher_training import load_backbone, train_teacher_epoch
+from src.teacher_training import (
+    build_prompts as _build_teacher_prompts,
+    encode_images, encode_classes, load_backbone, train_teacher_epoch,
+)
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -29,23 +28,6 @@ def _load_clip_model(backbone):
         state_dict = torch.load(model_path, map_location="cpu", weights_only=True)
 
     return build_model(state_dict)
-
-
-def _build_teacher_prompts(args, teacher):
-    controller = build_teacher_prompt_controller(
-        teacher=teacher,
-        n_ctx=args.teacher_n_ctx_visual,
-        depth=args.teacher_prompt_depth,
-        std=args.teacher_prompt_std,
-        seed=args.teacher_prompt_seed,
-    )
-    print(
-        "[Teacher Prompt] initialized for teacher pretraining "
-        f"(n_ctx_visual={args.teacher_n_ctx_visual}, "
-        f"depth={controller.depth}, std={args.teacher_prompt_std}, "
-        f"trainable_params={controller.trainable_parameter_count():,})"
-    )
-    return controller
 
 
 def _load_teacher(args):
@@ -185,49 +167,6 @@ class CustomCLIP(nn.Module):
             f"sketch_temperature={cfg.sketch_text_kd_temperature}"
         )
 
-    @torch.no_grad()
-    def _materialize_teacher_features(
-        self,
-        paths,
-        modality,
-        batch_size,
-        workers,
-        show_progress,
-    ):
-        teacher_parameter = self._teacher.visual.conv1.weight
-        teacher_device = teacher_parameter.device
-        teacher_dtype = teacher_parameter.dtype
-        dataset = TeacherFeatureDataset(paths, self.cfg.max_size)
-        loader = DataLoader(
-            dataset,
-            batch_size=batch_size,
-            shuffle=False,
-            num_workers=workers,
-            pin_memory=True,
-            persistent_workers=False,
-            prefetch_factor=1 if workers > 0 else None,
-        )
-        output = torch.empty(
-            len(paths),
-            self._teacher.visual.output_dim,
-            dtype=torch.float16,
-        )
-        offset = 0
-        batches = tqdm(
-            loader,
-            desc=f"Teacher seen {modality}",
-            disable=not show_progress,
-        )
-        for images in batches:
-            images = images.to(
-                teacher_device, dtype=teacher_dtype, non_blocking=True
-            )
-            features = self.teacher_prompts(images, modality)
-            end = offset + len(features)
-            output[offset:end].copy_(features.to(dtype=torch.float16).cpu())
-            offset = end
-        return output
-
     def prepare_teacher(self, train_dataset):
         """Fit once and encode every seen image once for evaluation and KD."""
         cfg = self.cfg
@@ -237,11 +176,11 @@ class CustomCLIP(nn.Module):
         self.teacher_prompts.eval().requires_grad_(False)
         if self.image_text_kd_active:
             self.get_teacher_text_features()
-        sketches = self._materialize_teacher_features(
-            train_dataset.all_sketches_path, "sketch", cfg.test_batch_size, cfg.workers, cfg.progress
+        sketches = encode_images(
+            cfg, self._teacher, self.teacher_prompts, train_dataset.all_sketches_path, "sketch"
         )
-        photos = self._materialize_teacher_features(
-            train_dataset.all_photo_paths, "photo", cfg.test_batch_size, cfg.workers, cfg.progress
+        photos = encode_images(
+            cfg, self._teacher, self.teacher_prompts, train_dataset.all_photo_paths, "photo"
         )
         train_dataset.set_teacher_features(sketches, photos)
         self.teacher_prompts = None
@@ -261,29 +200,10 @@ class CustomCLIP(nn.Module):
         if self._teacher_sketch_text is not None:
             return self._teacher_sketch_text, self._teacher_photo_text
 
-        sketch_texts = [
-            f"a sketch of a {name.replace('_', ' ')}."
-            for name in self.classnames
-        ]
-        photo_texts = [
-            f"a photo of a {name.replace('_', ' ')}."
-            for name in self.classnames
-        ]
-        teacher_device = next(self._teacher.parameters()).device
-        tokens = self._teacher.text_tokenizer(
-            sketch_texts + photo_texts
-        ).to(teacher_device)
-        with torch.no_grad():
-            text_features = F.normalize(
-                self._teacher.encode_text(tokens).float(), dim=-1
-            )
-        class_count = len(self.classnames)
-        self._teacher_sketch_text = text_features[:class_count]
-        self._teacher_photo_text = text_features[class_count:]
-        return (
-            self._teacher_sketch_text,
-            self._teacher_photo_text,
+        self._teacher_sketch_text, self._teacher_photo_text = encode_classes(
+            self._teacher, self.classnames
         )
+        return self._teacher_sketch_text, self._teacher_photo_text
 
     def get_visual_prompt(self, modality):
         if modality == "photo":
