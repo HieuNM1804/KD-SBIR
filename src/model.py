@@ -1,163 +1,23 @@
-import hashlib
-import json
-import os
-from pathlib import Path
-
 import torch
 import torch.nn as nn
 import pytorch_lightning as pl
 from torch.nn import functional as F
-from torch.utils.checkpoint import checkpoint
-from torchmetrics.functional.retrieval import (
-    retrieval_average_precision,
-    retrieval_precision,
-)
 import open_clip
 from torch.utils.data import DataLoader
 from tqdm.auto import tqdm
 
 from clip import clip
 from clip.model import build_model
-from src.dataset import (
-    TeacherFeatureDataset,
-    WorkerInvariantSampler,
-)
-from src.losses import (
-    batch_hard_teacher_triplet_loss,
-    loss_fn,
-)
+from src.dataset import TeacherFeatureDataset
+from src.losses import loss_fn
 from src.teacher_prompts import build_teacher_prompt_controller
 from src.teachers import TEACHERS
+from src.teacher_training import load_backbone, train_teacher_epoch
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-TEACHER_CACHE_FORMAT_VERSION = 6
-
-
-def _retrieval_metrics(
-    query_features,
-    gallery_features,
-    query_labels,
-    gallery_labels,
-    dataset,
-):
-    query_labels = query_labels.cpu()
-    gallery_labels = gallery_labels.cpu()
-    ap = torch.zeros(len(query_features))
-    precision_at_k = torch.zeros(len(query_features))
-    if dataset == "sketchy_2":
-        map_k = 200
-        p_k = 200
-    else:
-        map_k = 0
-        p_k = 200 if dataset == "quickdraw" else 100
-
-    for index, query_feature in enumerate(query_features):
-        cosine = F.cosine_similarity(
-            query_feature.unsqueeze(0), gallery_features
-        ).cpu()
-        score = ((cosine + 1.0) * 0.5).clamp(
-            min=torch.finfo(cosine.dtype).eps,
-            max=1.0,
-        )
-        target = gallery_labels.eq(query_labels[index])
-        if map_k:
-            ap[index] = retrieval_average_precision(
-                score,
-                target,
-                top_k=min(map_k, len(gallery_features)),
-            )
-        else:
-            ap[index] = retrieval_average_precision(score, target)
-        precision_at_k[index] = retrieval_precision(
-            score,
-            target,
-            top_k=p_k,
-        )
-
-    return ap.mean(), precision_at_k.mean(), map_k, p_k
-
-
-def _teacher_training_config(args):
-    """Parameters that can change the prompt-tuned teacher targets."""
-    spec = TEACHERS[args.teacher]
-    return {
-        "teacher_model": spec.model,
-        "teacher_pretrained": spec.pretrained,
-        "teacher_output_dim": spec.output_dim,
-        "teacher_precision": "fp16",
-        "teacher_n_ctx_visual": args.teacher_n_ctx_visual,
-        "teacher_prompt_depth": args.teacher_prompt_depth,
-        "teacher_prompt_std": args.teacher_prompt_std,
-        "teacher_prompt_seed": args.teacher_prompt_seed,
-        "teacher_prompt_gradient_checkpointing": (
-            args.teacher_prompt_gradient_checkpointing
-        ),
-        "teacher_prompt_lr": args.teacher_prompt_lr,
-        "teacher_momentum": args.teacher_momentum,
-        "teacher_weight_decay": args.teacher_weight_decay,
-        "pretrain_epochs": args.teacher_pretrain_epochs,
-        "pretrain_batch_size": args.teacher_pretrain_batch_size,
-        "lambda_retrieval": args.lambda_teacher_retrieval,
-        "teacher_triplet_direction": "sketch_to_photo",
-        "triplet_margin": args.teacher_triplet_margin,
-        "scheduler": "StepLR",
-        "scheduler_step_size": args.teacher_scheduler_step_size,
-        "scheduler_gamma": args.teacher_scheduler_gamma,
-        "checkpoint_selection": "best_unseen_precision",
-        "seed": args.seed,
-    }
-
-
-def default_teacher_cache_path(args, train_dataset):
-    """Build a reusable cache path from the dataset and teacher configuration."""
-    dataset_digest = hashlib.sha256()
-    dataset_digest.update(args.dataset.encode("utf-8"))
-    dataset_digest.update(str(train_dataset.max_size).encode("utf-8"))
-    for classname in train_dataset.all_categories:
-        dataset_digest.update(classname.encode("utf-8"))
-        dataset_digest.update(b"\0")
-    paths = train_dataset.all_sketches_path + train_dataset.all_photo_paths
-    for path in paths:
-        relative = os.path.relpath(path, args.root).replace("\\", "/")
-        dataset_digest.update(relative.encode("utf-8"))
-        dataset_digest.update(b"\0")
-
-    cache_key = {
-        "format_version": TEACHER_CACHE_FORMAT_VERSION,
-        "dataset": args.dataset,
-        "dataset_fingerprint": dataset_digest.hexdigest(),
-        "teacher": _teacher_training_config(args),
-    }
-    encoded = json.dumps(
-        cache_key,
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    config_hash = hashlib.sha256(encoded).hexdigest()[:16]
-
-    cache_dir = args.teacher_cache_dir
-    if not cache_dir:
-        kaggle_working = Path("/kaggle/working")
-        cache_dir = (
-            kaggle_working / "teacher_cache"
-            if kaggle_working.is_dir()
-            else Path("teacher_cache")
-        )
-    return str(Path(cache_dir) / f"{args.dataset}_{config_hash}.pt")
-
-
 def _image_text_kd_active(args):
     return args.lambda_modality > 0
-
-
-def _persistent_teacher_cache_available(args):
-    return (
-        args.teacher_pretrain_epochs > 0
-        and bool(args.teacher_cache_path)
-        and not args.rebuild_teacher_cache
-        and Path(args.teacher_cache_path).is_file()
-    )
 
 
 def _load_clip_model(backbone):
@@ -166,15 +26,12 @@ def _load_clip_model(backbone):
         model = torch.jit.load(model_path, map_location="cpu").eval()
         state_dict = model.state_dict()
     except RuntimeError:
-        state_dict = torch.load(model_path, map_location="cpu")
+        state_dict = torch.load(model_path, map_location="cpu", weights_only=True)
 
     return build_model(state_dict)
 
 
 def _build_teacher_prompts(args, teacher):
-    if teacher is None or args.teacher_pretrain_epochs == 0:
-        return None
-
     controller = build_teacher_prompt_controller(
         teacher=teacher,
         n_ctx=args.teacher_n_ctx_visual,
@@ -192,49 +49,9 @@ def _build_teacher_prompts(args, teacher):
 
 
 def _load_teacher(args):
-    if _persistent_teacher_cache_available(args):
-        print(
-            "[Teacher Cache] persistent cache found; "
-            f"skipping {args.teacher} loading."
-        )
-        return None
-
-    if (
-        args.lambda_domain <= 0
-        and not _image_text_kd_active(args)
-        and args.teacher_pretrain_epochs == 0
-    ):
-        return None
-
     spec = TEACHERS[args.teacher]
-    print(
-        f"[Teacher] Loading {spec.model} ({spec.pretrained}) in FP16, "
-        f"output_dim={spec.output_dim}"
-    )
-    if args.teacher == "openai_b32":
-        # Use the same verified OpenAI checkpoint file as the default student.
-        # OpenCLIP builds an independent model compatible with teacher prompts.
-        teacher = open_clip.load_openai_model(
-            clip.download_model("ViT-B/32"), precision="fp16", device=device
-        )
-    else:
-        cfg = open_clip.get_pretrained_cfg(spec.model, spec.pretrained)
-        if not cfg:
-            raise ValueError(f"Missing OpenCLIP pretrained config for {args.teacher}")
-        teacher = open_clip.create_model(
-            spec.model,
-            pretrained=spec.pretrained,
-            force_quick_gelu=bool(cfg.get("quick_gelu", False)),
-            precision="fp16",
-            device=device,
-        )
-    if teacher.visual.output_dim != spec.output_dim:
-        raise ValueError(
-            f"{args.teacher} has output_dim={teacher.visual.output_dim}, "
-            f"expected {spec.output_dim}."
-        )
-    teacher.eval().requires_grad_(False)
-    if args.teacher_pretrain_epochs > 0 or _image_text_kd_active(args):
+    teacher = load_backbone(args.teacher, device)
+    if _image_text_kd_active(args):
         teacher.text_tokenizer = open_clip.get_tokenizer(spec.model)
     return teacher
 
@@ -284,7 +101,7 @@ class CustomCLIP(nn.Module):
         cfg,
         clip_model,
         classnames,
-        teacher=None,
+        teacher,
     ):
         super().__init__()
         self.cfg = cfg
@@ -342,11 +159,9 @@ class CustomCLIP(nn.Module):
             persistent=False,
         )
 
-        # The pretrained teacher is reloaded when needed and must not be saved
-        # inside every student checkpoint.
+        # Keep the frozen teacher outside the student optimizer.
         object.__setattr__(self, "_teacher", teacher)
-        self.persistent_teacher_cache = _persistent_teacher_cache_available(cfg)
-        self.teacher_active = teacher is not None or self.persistent_teacher_cache
+        self.teacher_active = True
         self.teacher_prompts = _build_teacher_prompts(cfg, teacher)
 
         self.register_buffer("_teacher_sketch_text", None, persistent=False)
@@ -370,287 +185,6 @@ class CustomCLIP(nn.Module):
             f"sketch_temperature={cfg.sketch_text_kd_temperature}"
         )
 
-    @staticmethod
-    def _path_fingerprint(paths, root):
-        digest = hashlib.sha256()
-        for path in paths:
-            relative = os.path.relpath(path, root).replace("\\", "/")
-            digest.update(relative.encode("utf-8"))
-            digest.update(b"\0")
-        return digest.hexdigest()
-
-    def _teacher_cache_metadata(self, train_dataset):
-        cfg = self.cfg
-        return {
-            "format_version": TEACHER_CACHE_FORMAT_VERSION,
-            "dataset": cfg.dataset,
-            "max_size": train_dataset.max_size,
-            "classnames": list(self.classnames),
-            "sketch_count": len(train_dataset.all_sketches_path),
-            "photo_count": len(train_dataset.all_photo_paths),
-            "sketch_fingerprint": self._path_fingerprint(
-                train_dataset.all_sketches_path, cfg.root
-            ),
-            "photo_fingerprint": self._path_fingerprint(
-                train_dataset.all_photo_paths, cfg.root
-            ),
-            **_teacher_training_config(cfg),
-        }
-
-    def _load_persistent_teacher_cache(self, train_dataset):
-        cache_path = Path(self.cfg.teacher_cache_path)
-        try:
-            payload = torch.load(
-                cache_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-        except TypeError:
-            payload = torch.load(cache_path, map_location="cpu")
-
-        expected = self._teacher_cache_metadata(train_dataset)
-        actual = payload.get("metadata", {})
-        mismatches = [
-            key
-            for key, expected_value in expected.items()
-            if actual.get(key) != expected_value
-        ]
-        required_tensors = (
-            "teacher_sketch_features",
-            "teacher_photo_features",
-            "teacher_sketch_text",
-            "teacher_photo_text",
-        )
-        missing = [key for key in required_tensors if key not in payload]
-        if mismatches or missing:
-            details = []
-            if mismatches:
-                details.append("metadata: " + ", ".join(mismatches))
-            if missing:
-                details.append("tensors: " + ", ".join(missing))
-            raise RuntimeError(
-                f"Teacher cache {cache_path} is incompatible ({'; '.join(details)}). "
-                "Use another --teacher_cache_path or pass "
-                "--rebuild_teacher_cache."
-            )
-
-        train_dataset.set_teacher_features(
-            payload["teacher_sketch_features"],
-            payload["teacher_photo_features"],
-        )
-        self._teacher_sketch_text = payload["teacher_sketch_text"]
-        self._teacher_photo_text = payload["teacher_photo_text"]
-        self.teacher_active = True
-        self.teacher_prompts = None
-        object.__setattr__(self, "_teacher", None)
-        cache_size_mb = cache_path.stat().st_size / 1024**2
-        print(
-            f"[Teacher Cache] loaded {cache_path} ({cache_size_mb:.1f} MB); "
-            f"skipped {self.cfg.teacher} encoding and teacher pretraining."
-        )
-
-    def _encode_teacher_image(self, images, modality):
-        if self.teacher_prompts is None:
-            return self._teacher.encode_image(images)
-
-        def encode(current_images):
-            return self.teacher_prompts(current_images, modality)
-
-        if (
-            self.cfg.teacher_prompt_gradient_checkpointing
-            and torch.is_grad_enabled()
-        ):
-            return checkpoint(encode, images, use_reentrant=False)
-        return encode(images)
-
-    def _pretrain_teacher_prompts(
-        self,
-        train_dataset,
-        val_sketch_loader,
-        val_photo_loader,
-        workers,
-        show_progress,
-    ):
-        if self.teacher_prompts is None:
-            raise RuntimeError(
-                "Teacher prompt pretraining requires "
-                "teacher_pretrain_epochs > 0."
-            )
-
-        cfg = self.cfg
-        teacher_parameter = self._teacher.visual.conv1.weight
-        teacher_device = teacher_parameter.device
-        teacher_dtype = teacher_parameter.dtype
-        self.teacher_prompts.requires_grad_(True)
-        loader = DataLoader(
-            train_dataset,
-            batch_size=cfg.teacher_pretrain_batch_size,
-            shuffle=False,
-            sampler=WorkerInvariantSampler(train_dataset, cfg.seed),
-            drop_last=True,
-            num_workers=workers,
-            pin_memory=True,
-            persistent_workers=workers > 0,
-            prefetch_factor=4 if workers > 0 else None,
-            generator=torch.Generator().manual_seed(cfg.seed),
-        )
-        optimizer = torch.optim.SGD(
-            self.teacher_prompts.parameters(),
-            lr=cfg.teacher_prompt_lr,
-            momentum=cfg.teacher_momentum,
-            weight_decay=cfg.teacher_weight_decay,
-        )
-        scheduler = torch.optim.lr_scheduler.StepLR(
-            optimizer,
-            step_size=cfg.teacher_scheduler_step_size,
-            gamma=cfg.teacher_scheduler_gamma,
-        )
-        scaler = torch.amp.GradScaler(
-            "cuda",
-            enabled=teacher_device.type == "cuda",
-        )
-        best_precision = -float("inf")
-        best_epoch = 0
-        best_prompt_state = None
-
-        for epoch in range(cfg.teacher_pretrain_epochs):
-            retrieval_total = 0.0
-            steps = 0
-            batches = tqdm(
-                loader,
-                desc=(
-                    "Teacher prompt pretrain "
-                    f"{epoch + 1}/{cfg.teacher_pretrain_epochs}"
-                ),
-                disable=not show_progress,
-            )
-            with torch.enable_grad():
-                for photo, sketch, _, _, labels in batches:
-                    photo = photo.to(
-                        teacher_device, dtype=teacher_dtype, non_blocking=True
-                    )
-                    sketch = sketch.to(
-                        teacher_device, dtype=teacher_dtype, non_blocking=True
-                    )
-                    labels = labels.to(teacher_device, non_blocking=True)
-                    with torch.amp.autocast(
-                        "cuda",
-                        dtype=torch.float16,
-                        enabled=teacher_device.type == "cuda",
-                    ):
-                        photo_features = self._encode_teacher_image(
-                            photo, "photo"
-                        )
-                        sketch_features = self._encode_teacher_image(
-                            sketch, "sketch"
-                        )
-                        retrieval = batch_hard_teacher_triplet_loss(
-                            sketch_features,
-                            photo_features,
-                            labels,
-                            cfg.teacher_triplet_margin,
-                        )
-                        loss = cfg.lambda_teacher_retrieval * retrieval
-                    optimizer.zero_grad(set_to_none=True)
-                    scaler.scale(loss).backward()
-                    scaler.step(optimizer)
-                    scaler.update()
-
-                    retrieval_total += retrieval.detach().item()
-                    steps += 1
-                    if show_progress:
-                        batches.set_postfix(
-                            T_TRI=f"{retrieval.item():.3f}",
-                        )
-            scheduler.step()
-            if steps == 0:
-                raise RuntimeError(
-                    "Teacher pretraining produced no complete batches."
-                )
-            print(
-                f"[Teacher Pretrain] epoch={epoch + 1}, "
-                f"retrieval={retrieval_total / steps:.6f}"
-            )
-            precision = self._validate_teacher_unseen(
-                val_sketch_loader,
-                val_photo_loader,
-                epoch + 1,
-                show_progress,
-            )
-            if precision > best_precision:
-                best_precision = precision
-                best_epoch = epoch + 1
-                best_prompt_state = {
-                    key: value.detach().cpu().clone()
-                    for key, value in self.teacher_prompts.state_dict().items()
-                }
-
-        if best_prompt_state is None:
-            raise RuntimeError("Teacher best-precision state was not created.")
-        self.teacher_prompts.load_state_dict(best_prompt_state, strict=True)
-        self.teacher_best_precision = best_precision
-        self.teacher_best_epoch = best_epoch
-        print(
-            "[Teacher Best] restored visual prompts from "
-            f"epoch={best_epoch}, precision={best_precision:.6f}"
-        )
-
-        self.teacher_prompts.requires_grad_(False)
-
-    @torch.no_grad()
-    def _validate_teacher_unseen(
-        self,
-        val_sketch_loader,
-        val_photo_loader,
-        epoch,
-        show_progress,
-    ):
-        teacher_parameter = self._teacher.visual.conv1.weight
-        teacher_device = teacher_parameter.device
-        teacher_dtype = teacher_parameter.dtype
-
-        def encode_loader(loader, modality):
-            features = []
-            labels = []
-            batches = tqdm(
-                loader,
-                desc=f"Teacher unseen {modality} epoch {epoch}",
-                disable=not show_progress,
-            )
-            for images, current_labels in batches:
-                images = images.to(
-                    teacher_device,
-                    dtype=teacher_dtype,
-                    non_blocking=True,
-                )
-                current_features = self._encode_teacher_image(
-                    images, modality
-                )
-                features.append(current_features.float().cpu())
-                labels.append(current_labels.cpu())
-            return torch.cat(features), torch.cat(labels)
-
-        sketch_features, sketch_labels = encode_loader(
-            val_sketch_loader, "sketch"
-        )
-        photo_features, photo_labels = encode_loader(
-            val_photo_loader, "photo"
-        )
-        mean_ap, precision, map_k, p_k = _retrieval_metrics(
-            sketch_features,
-            photo_features,
-            sketch_labels,
-            photo_labels,
-            self.cfg.dataset,
-        )
-        map_name = f"mAP@{map_k}" if map_k else "mAP@all"
-        print(
-            f"[Teacher Validation] epoch={epoch}, "
-            f"{map_name}={mean_ap.item():.4f}, "
-            f"P@{p_k}={precision.item():.4f}"
-        )
-        return precision.item()
-
     @torch.no_grad()
     def _materialize_teacher_features(
         self,
@@ -671,7 +205,7 @@ class CustomCLIP(nn.Module):
             num_workers=workers,
             pin_memory=True,
             persistent_workers=False,
-            prefetch_factor=4 if workers > 0 else None,
+            prefetch_factor=1 if workers > 0 else None,
         )
         output = torch.empty(
             len(paths),
@@ -681,130 +215,40 @@ class CustomCLIP(nn.Module):
         offset = 0
         batches = tqdm(
             loader,
-            desc=f"Caching {modality} teacher features",
+            desc=f"Teacher seen {modality}",
             disable=not show_progress,
         )
         for images in batches:
             images = images.to(
                 teacher_device, dtype=teacher_dtype, non_blocking=True
             )
-            features = self._encode_teacher_image(images, modality)
+            features = self.teacher_prompts(images, modality)
             end = offset + len(features)
             output[offset:end].copy_(features.to(dtype=torch.float16).cpu())
             offset = end
         return output
 
-    def _save_persistent_teacher_cache(
-        self,
-        train_dataset,
-        sketch_features,
-        photo_features,
-        prompt_state,
-    ):
-        if not self.cfg.teacher_cache_path:
-            return
-
-        cache_path = Path(self.cfg.teacher_cache_path)
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = cache_path.with_name(cache_path.name + ".tmp")
-        payload = {
-            "metadata": self._teacher_cache_metadata(train_dataset),
-            "teacher_sketch_features": sketch_features.cpu(),
-            "teacher_photo_features": photo_features.cpu(),
-            "teacher_sketch_text": self._teacher_sketch_text.detach().cpu(),
-            "teacher_photo_text": self._teacher_photo_text.detach().cpu(),
-            "teacher_prompt_state_dict": prompt_state,
-            "teacher_best_epoch": getattr(self, "teacher_best_epoch", None),
-            "teacher_best_precision": getattr(
-                self,
-                "teacher_best_precision",
-                None,
-            ),
-        }
-        torch.save(payload, temporary_path)
-        os.replace(temporary_path, cache_path)
-        cache_size_mb = cache_path.stat().st_size / 1024**2
-        print(
-            f"[Teacher Cache] saved {cache_path} ({cache_size_mb:.1f} MB)."
+    def prepare_teacher(self, train_dataset):
+        """Fit once and encode every seen image once for evaluation and KD."""
+        cfg = self.cfg
+        stats = train_teacher_epoch(
+            cfg, self._teacher, self.teacher_prompts, train_dataset, cfg.workers, cfg.progress
         )
-
-    def cache_teacher_features(
-        self,
-        train_dataset,
-        val_sketch_loader,
-        val_photo_loader,
-        batch_size,
-        workers,
-        show_progress,
-    ):
-        if self.persistent_teacher_cache:
-            self._load_persistent_teacher_cache(train_dataset)
-            return
-        if self._teacher is None:
-            return
-
-        image_count = (
-            len(train_dataset.all_sketches_path)
-            + len(train_dataset.all_photo_paths)
-        )
-        cache_size_mb = (
-            image_count
-            * self._teacher.visual.output_dim
-            * torch.tensor([], dtype=torch.float16).element_size()
-            / 1024**2
-        )
-
-        if self.teacher_prompts is not None:
-            self._pretrain_teacher_prompts(
-                train_dataset,
-                val_sketch_loader,
-                val_photo_loader,
-                workers,
-                show_progress,
-            )
-
-        if self.image_text_kd_active or self.cfg.teacher_pretrain_epochs > 0:
+        self.teacher_prompts.eval().requires_grad_(False)
+        if self.image_text_kd_active:
             self.get_teacher_text_features()
-
-        sketch_features = self._materialize_teacher_features(
-            train_dataset.all_sketches_path,
-            "sketch",
-            batch_size,
-            workers,
-            show_progress,
+        sketches = self._materialize_teacher_features(
+            train_dataset.all_sketches_path, "sketch", cfg.test_batch_size, cfg.workers, cfg.progress
         )
-        photo_features = self._materialize_teacher_features(
-            train_dataset.all_photo_paths,
-            "photo",
-            batch_size,
-            workers,
-            show_progress,
+        photos = self._materialize_teacher_features(
+            train_dataset.all_photo_paths, "photo", cfg.test_batch_size, cfg.workers, cfg.progress
         )
-        train_dataset.set_teacher_features(sketch_features, photo_features)
-
-        if self.cfg.teacher_pretrain_epochs > 0:
-            prompt_state = {
-                key: value.detach().cpu()
-                for key, value in self.teacher_prompts.state_dict().items()
-            }
-            self._save_persistent_teacher_cache(
-                train_dataset,
-                sketch_features,
-                photo_features,
-                prompt_state,
-            )
-
-        teacher = self._teacher
+        train_dataset.set_teacher_features(sketches, photos)
         self.teacher_prompts = None
         object.__setattr__(self, "_teacher", None)
-        del teacher
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-
-        print(
-            f"[Teacher Cache] materialized {image_count:,} seen-image features "
-            f"({cache_size_mb:.1f} MB). Released {self.cfg.teacher}."
-        )
+        return stats
 
     def train(self, mode=True):
         super().train(mode)
@@ -917,13 +361,12 @@ class CustomCLIP(nn.Module):
 
 
 class ZS_SBIR(pl.LightningModule):
-    def __init__(self, args, classnames):
+    def __init__(self, args, classnames, report):
         super().__init__()
         self.args = args
         clip_model = _load_clip_model(args.backbone)
 
-        self.distance_fn = lambda x, y: F.cosine_similarity(x, y)
-        self.best_precision = 0.0
+        self.report = report
 
         teacher = _load_teacher(args)
         self.model = CustomCLIP(
@@ -936,24 +379,6 @@ class ZS_SBIR(pl.LightningModule):
         self.val_step_outputs_sk = []
         self.val_step_outputs_ph = []
 
-    def cache_teacher_features(
-        self,
-        train_dataset,
-        val_sketch_loader,
-        val_photo_loader,
-        batch_size,
-        workers,
-        show_progress,
-    ):
-        self.model.cache_teacher_features(
-            train_dataset,
-            val_sketch_loader,
-            val_photo_loader,
-            batch_size,
-            workers,
-            show_progress,
-        )
-        
     def configure_optimizers(self):
         student_params = [
             parameter
@@ -1017,56 +442,15 @@ class ZS_SBIR(pl.LightningModule):
         return loss
     
     def validation_step(self, batch, batch_idx, dataloader_idx):
-        image_tensor, label = batch
-        if dataloader_idx == 0:
-            feat = self.model.extract_feature(image_tensor, "sketch")
-            self.val_step_outputs_sk.append((feat, label))
-        else:
-            feat = self.model.extract_feature(image_tensor, "photo")
-            self.val_step_outputs_ph.append((feat, label))
+        mode = "sketch" if dataloader_idx == 0 else "photo"
+        outputs = self.val_step_outputs_sk if mode == "sketch" else self.val_step_outputs_ph
+        outputs.append(self.model.extract_feature(batch, mode).cpu())
 
     def on_validation_epoch_end(self):
-        query_features = torch.cat(
-            [features for features, _ in self.val_step_outputs_sk]
+        self.report.record(
+            "student", self.current_epoch + 1,
+            torch.cat(self.val_step_outputs_sk), torch.cat(self.val_step_outputs_ph),
+            self.device,
         )
-        gallery_features = torch.cat(
-            [features for features, _ in self.val_step_outputs_ph]
-        )
-        sketch_labels = torch.cat(
-            [labels for _, labels in self.val_step_outputs_sk]
-        ).cpu()
-        photo_labels = torch.cat(
-            [labels for _, labels in self.val_step_outputs_ph]
-        ).cpu()
-
-        mAP, precision, map_k, p_k = _retrieval_metrics(
-            query_features,
-            gallery_features,
-            sketch_labels,
-            photo_labels,
-            self.args.dataset,
-        )
-        self.log("mAP", mAP, on_step=False, on_epoch=True)
-        self.log("precision", precision, on_step=False, on_epoch=True)
-        if self.global_step > 0:
-            self.best_precision = max(
-                self.best_precision,
-                precision.item(),
-            )
-
-        if map_k:
-            print(
-                f"mAP@{map_k}: {mAP.item()}, P@{p_k}: {precision}, "
-                f"Best P@{p_k}: {self.best_precision}"
-            )
-        else:
-            print(
-                f"mAP@all: {mAP.item()}, P@{p_k}: {precision}, "
-                f"Best P@{p_k}: {self.best_precision}"
-            )
-        train_loss = self.trainer.callback_metrics.get("train_loss")
-        if train_loss is not None:
-            print(f"Train loss (epoch avg): {train_loss.item():.6f}")
-
         self.val_step_outputs_sk.clear()
         self.val_step_outputs_ph.clear()

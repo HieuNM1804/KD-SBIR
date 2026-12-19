@@ -1,10 +1,7 @@
-"""Offline checks for the teacher CLI, checkpoint routing and prompt cache."""
+"""Offline checks for the single-teacher seen training CLI and original weights."""
 
 from contextlib import redirect_stderr
 import io
-from pathlib import Path
-import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -31,27 +28,20 @@ class SelectableTeacherTests(unittest.TestCase):
             with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
                 self.args(*options)
 
-    def test_original_weights_ignore_even_an_existing_tuned_cache(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "tuned.pt"
-            path.touch()
-            args = self.args("--teacher", "openai_b32", "--teacher_cache_path", str(path))
-            with patch.object(open_clip, "load_openai_model") as load, \
-                    patch.object(model.clip, "download_model", return_value="weights.pt") as weights:
-                self.assertTrue(model._persistent_teacher_cache_available(args))
-                self.assertIsNone(model._load_teacher(args))
-                load.assert_not_called()
-                weights.assert_not_called()
-
-                args.teacher_pretrain_epochs = 0
-                self.assertFalse(model._persistent_teacher_cache_available(args))
-                load.return_value.visual.output_dim = 512
-                teacher = model._load_teacher(args)
-                self.assertIs(teacher, load.return_value)
-                weights.assert_called_once_with("ViT-B/32")
-                load.assert_called_once_with("weights.pt", precision="fp16", device=model.device)
-                self.assertIsNone(model._build_teacher_prompts(args, teacher))
-                teacher.eval.return_value.requires_grad_.assert_called_once_with(False)
+    def test_training_is_always_fresh(self):
+        self.assertEqual((self.args().dataset, self.args().epochs), ("sketchy_2", 5))
+        for options in (["--teacher_pretrain_epochs", "0"], ["--teacher_pretrain_epochs", "2"],
+                        ["--teacher_cache_path", "old.pt"], ["--ckpt_path", "resume.ckpt"]):
+            with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+                self.args(*options)
+        with patch.object(open_clip, "load_openai_model") as load, \
+                patch.object(model.clip, "download_model", return_value="weights.pt") as weights:
+            load.return_value.visual.output_dim = 512
+            teacher = model._load_teacher(self.args("--teacher", "openai_b32"))
+            self.assertIs(teacher, load.return_value)
+            weights.assert_called_once_with("ViT-B/32")
+            load.assert_called_once_with("weights.pt", precision="fp16", device=model.device)
+            teacher.eval.return_value.requires_grad_.assert_called_once_with(False)
 
     def test_openclip_tags_and_activations(self):
         expected = {
@@ -75,21 +65,6 @@ class SelectableTeacherTests(unittest.TestCase):
                 teacher.eval.return_value.requires_grad_.assert_called_once_with(False)
                 tokenizer.assert_called_once_with(name)
                 self.assertIs(teacher.text_tokenizer, tokenizer.return_value)
-
-    def test_each_teacher_gets_a_separate_cache_even_for_same_width(self):
-        data = SimpleNamespace(
-            max_size=224, all_categories=["cat"],
-            all_sketches_path=["dataset/sketch/cat/s.png"],
-            all_photo_paths=["dataset/photo/cat/p.jpg"],
-        )
-        paths = set()
-        for key, spec in TEACHERS.items():
-            args = self.args("--teacher", key)
-            cfg = model._teacher_training_config(args)
-            self.assertEqual(cfg["teacher_output_dim"], spec.output_dim)
-            self.assertEqual(cfg["teacher_pretrained"], spec.pretrained)
-            paths.add(model.default_teacher_cache_path(args, data))
-        self.assertEqual(len(paths), len(TEACHERS))
 
     def test_raw_and_prompted_output_shapes_without_downloading_weights(self):
         # Construct the full architectures on the meta device for shape checks.

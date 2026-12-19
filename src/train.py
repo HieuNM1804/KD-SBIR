@@ -3,6 +3,7 @@ import os
 # Required by deterministic CUDA matrix multiplication. It must be set before
 # importing torch and before CUDA is initialized.
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
+os.environ.setdefault("USE_TF", "0")
 
 import argparse
 import random
@@ -11,12 +12,12 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from pytorch_lightning import Trainer
-from pytorch_lightning.callbacks import ModelCheckpoint, TQDMProgressBar
-from pytorch_lightning.loggers import TensorBoardLogger
+from pytorch_lightning.callbacks import TQDMProgressBar
 
-from src.dataset import TrainDataset, ValidDataset, WorkerInvariantSampler
+from src.dataset import TrainDataset, TeacherFeatureDataset, WorkerInvariantSampler
+from src.teacher_retrieval import SeenReport
 from src.data_config import UNSEEN_CLASSES
-from src.model import ZS_SBIR, default_teacher_cache_path
+from src.model import ZS_SBIR
 from src.teachers import TEACHERS
 
 
@@ -46,14 +47,18 @@ def get_loaders(args):
     seed_everything(args.seed)
     
     train_dataset = TrainDataset(args)
-    val_sketch = ValidDataset(args, mode='sketch')
-    val_photo = ValidDataset(args)
+    if len(train_dataset.all_categories) < 2:
+        raise ValueError("Expected at least two seen classes")
+    if len(train_dataset) < max(args.teacher_pretrain_batch_size, args.batch_size):
+        raise ValueError("Insufficient seen sketches for a full teacher and student batch")
+    val_sketch = TeacherFeatureDataset(train_dataset.all_sketches_path, args.max_size)
+    val_photo = TeacherFeatureDataset(train_dataset.all_photo_paths, args.max_size)
 
     loader_kwargs = dict(
         num_workers=args.workers,
         pin_memory=True,
         persistent_workers=args.workers > 0,
-        prefetch_factor=4 if args.workers > 0 else None,
+        prefetch_factor=1 if args.workers > 0 else None,
         worker_init_fn=seed_worker,
     )
 
@@ -93,19 +98,13 @@ def parse_args(argv=None):
         help="Dataset root containing sketch/ and photo/.",
     )
     parser.add_argument(
-        "--ckpt_path",
-        type=str,
-        default="",
-        help="Student checkpoint to resume.",
-    )
-    parser.add_argument(
         "--dataset",
         type=str,
-        default="sketchy_1",
+        default="sketchy_2",
         choices=sorted(UNSEEN_CLASSES),
-        help="Zero-shot split.",
+        help="Use the seen classes of this split.",
     )
-    parser.add_argument("--backbone", type=str, default="ViT-B/32")
+    parser.add_argument("--backbone", choices=["ViT-B/32"], default="ViT-B/32")
     parser.add_argument("--max_size", type=int, default=224)
     parser.add_argument(
         "--n_ctx_visual",
@@ -113,7 +112,7 @@ def parse_args(argv=None):
         default=3,
         help=(
             "Number of independent random deep visual-prompt tokens per "
-            "modality; 0 disables visual prompts."
+            "modality."
         ),
     )
     parser.add_argument(
@@ -144,12 +143,12 @@ def parse_args(argv=None):
         help="SGD weight decay for student optimization.",
     )
     parser.add_argument("--batch_size", type=int, default=64)
-    parser.add_argument("--test_batch_size", type=int, default=1024)
-    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument("--test_batch_size", type=int, default=128)
+    parser.add_argument("--epochs", type=int, default=5, help="Student KD epochs")
     parser.add_argument(
         "--workers",
         type=int,
-        default=8,
+        default=4,
         help="Number of DataLoader workers; sample RNG is worker-count invariant.",
     )
     parser.add_argument(
@@ -227,55 +226,14 @@ def parse_args(argv=None):
         help="SGD weight decay for teacher prompt pretraining.",
     )
     parser.add_argument(
-        "--teacher_pretrain_epochs",
-        type=int,
-        default=1,
-        help=(
-            "Pretrain teacher visual prompts for this many epochs, freeze them, "
-            "materialize tuned features before student training. Set 0 to "
-            "use the selected teacher with its original frozen weights."
-        ),
+        "--teacher_pretrain_epochs", type=int, choices=[1], default=1,
+        help="This experiment always trains teacher prompts for one epoch.",
     )
     parser.add_argument(
         "--teacher_pretrain_batch_size",
         type=int,
         default=64,
         help="Image batch size used during teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_scheduler_step_size",
-        type=int,
-        default=5,
-        help="StepLR step size for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_scheduler_gamma",
-        type=float,
-        default=0.1,
-        help="StepLR decay factor for teacher prompt pretraining.",
-    )
-    parser.add_argument(
-        "--teacher_cache_path",
-        type=str,
-        default="",
-        help=(
-            "Optional .pt file for persistent prompt-tuned teacher features and "
-            "text targets. Ignored when --teacher_pretrain_epochs is 0."
-        ),
-    )
-    parser.add_argument(
-        "--teacher_cache_dir",
-        type=str,
-        default="",
-        help=(
-            "Directory for automatically named teacher caches. Defaults to "
-            "/kaggle/working/teacher_cache on Kaggle and teacher_cache elsewhere."
-        ),
-    )
-    parser.add_argument(
-        "--rebuild_teacher_cache",
-        action="store_true",
-        help="Ignore and overwrite an existing persistent teacher cache.",
     )
     parser.add_argument(
         "--lambda_teacher_retrieval",
@@ -323,11 +281,10 @@ def parse_args(argv=None):
         default=0.02,
         help="Sketch-text KD temperature (default: 0.02).",
     )
-    parser.add_argument(
-        "--exp_name",
-        type=str,
-        default="teacher_visual_student_visual_only",
-    )
+    parser.add_argument("--output_dir", default="seen_metrics")
+    parser.add_argument("--exp_name", default="")
+    parser.add_argument("--retrieval_chunk_size", type=int, default=64,
+                        help="Sketch rows ranked simultaneously against all seen photos")
 
     args = parser.parse_args(argv)
     if args.teacher_prompt_seed is None:
@@ -336,15 +293,23 @@ def parse_args(argv=None):
         args.photo_text_kd_temperature = args.image_text_kd_temperature
     if args.sketch_text_kd_temperature is None:
         args.sketch_text_kd_temperature = args.image_text_kd_temperature
-    if args.n_ctx_visual < 0:
-        parser.error("--n_ctx_visual must be greater than or equal to 0.")
+    if args.n_ctx_visual < 1:
+        parser.error("--n_ctx_visual must be positive")
+    if args.workers < 0 or min(args.epochs, args.test_batch_size, args.retrieval_chunk_size) < 1:
+        parser.error("Invalid workers, epochs, evaluation batch size or retrieval chunk size")
+    if args.batch_size < 2 or args.lr <= 0:
+        parser.error("Student batch size must be >=2 and LR must be positive")
+    if args.lambda_teacher_retrieval <= 0 or args.teacher_triplet_margin < 0:
+        parser.error("Teacher retrieval weight must be positive and margin non-negative")
+    if args.lambda_domain == args.lambda_modality == 0:
+        parser.error("Enable at least one distillation loss")
     if args.prompt_depth < 1:
         parser.error("--prompt_depth must be greater than or equal to 1.")
     if args.momentum < 0:
         parser.error("--momentum must be non-negative.")
     if args.weight_decay < 0:
         parser.error("--weight_decay must be non-negative.")
-    if args.teacher_n_ctx_visual < 1 and args.teacher_pretrain_epochs > 0:
+    if args.teacher_n_ctx_visual < 1:
         parser.error(
             "--teacher_n_ctx_visual must be at least 1 when teacher prompts train."
         )
@@ -358,14 +323,8 @@ def parse_args(argv=None):
         parser.error("--teacher_momentum must be non-negative.")
     if args.teacher_weight_decay < 0:
         parser.error("--teacher_weight_decay must be non-negative.")
-    if args.teacher_pretrain_epochs < 0:
-        parser.error("--teacher_pretrain_epochs must be non-negative.")
     if args.teacher_pretrain_batch_size < 2:
         parser.error("--teacher_pretrain_batch_size must be at least 2.")
-    if args.teacher_scheduler_step_size < 1:
-        parser.error("--teacher_scheduler_step_size must be at least 1.")
-    if args.teacher_scheduler_gamma <= 0:
-        parser.error("--teacher_scheduler_gamma must be greater than 0.")
     if args.lambda_domain < 0:
         parser.error("--lambda_domain must be non-negative.")
     if args.lambda_modality < 0:
@@ -379,64 +338,31 @@ def parse_args(argv=None):
     return args
 
 
-if __name__ == "__main__":
-    args = parse_args()
-    print(
-        f"[Teacher] selected={args.teacher}, "
-        f"teacher_pretrain_epochs={args.teacher_pretrain_epochs}"
-    )
-    logger = TensorBoardLogger("tb_logs", name=args.exp_name)
-
-    checkpoint_callback = ModelCheckpoint(
-        monitor="precision",
-        dirpath=f"saved_models/{args.exp_name}",
-        filename="{epoch:02d}-{precision:.4f}",
-        save_top_k=1,
-        mode="max",
-        save_last=True,
-    )
-
-    train_loader, val_sketch_loader, val_photo_loader = get_loaders(args)
-    if not args.teacher_cache_path and args.teacher_pretrain_epochs > 0:
-        args.teacher_cache_path = default_teacher_cache_path(
-            args,
-            train_loader.dataset,
-        )
-        print(f"[Teacher Cache] automatic path: {args.teacher_cache_path}")
-
-    if args.teacher_pretrain_epochs == 0 and (
-        args.teacher_cache_path or args.rebuild_teacher_cache
-    ):
-        print("[Teacher] Using original weights. Ignoring prompt cache options.")
-
-    progress_bar = TQDMProgressBar(refresh_rate=20)
-
+def main(argv=None):
+    args = parse_args(argv)
+    if not torch.cuda.is_available():
+        raise RuntimeError("Enable a GPU runtime for teacher pretraining and distillation")
+    train, sketches, photos = get_loaders(args)
+    data = train.dataset
+    report = SeenReport(args, data)
+    print(f"[Seen] {args.dataset} | {len(data.all_categories)} classes | "
+          f"{len(data)} sketches | {len(data.all_photo_paths)} photos", flush=True)
+    print(f"[Run] {args.teacher} for 1 epoch, then {args.backbone} for {args.epochs} epochs")
     trainer = Trainer(
-        accelerator="gpu",
-        devices=1,
-        min_epochs=1,
-        max_epochs=args.epochs,
-        benchmark=False,
-        deterministic=True,
-        logger=logger,
-        check_val_every_n_epoch=1,
-        enable_progress_bar=args.progress,
-        callbacks=[checkpoint_callback, progress_bar],
+        accelerator="gpu", devices=1, max_epochs=args.epochs,
+        benchmark=False, deterministic=True, logger=False, enable_checkpointing=False,
+        check_val_every_n_epoch=1, num_sanity_val_steps=0,
+        enable_progress_bar=args.progress, enable_model_summary=False,
+        callbacks=[TQDMProgressBar(refresh_rate=20)] if args.progress else [],
     )
+    model = ZS_SBIR(args, data.all_categories, report)
+    stats = model.model.prepare_teacher(data)
+    report.record("teacher", 1, data.teacher_sketch_features, data.teacher_photo_features,
+                  torch.device("cuda"), training=stats)
+    print("[Student] Starting distillation with in-memory teacher features", flush=True)
+    trainer.fit(model, train, [sketches, photos])
+    print(f"Results saved in {report.directory}", flush=True)
 
-    model = ZS_SBIR(args=args, classnames=train_loader.dataset.all_categories)
-    if os.path.isfile(args.ckpt_path):
-        print(f"Resuming training from {args.ckpt_path}")
-        ckpt = torch.load(args.ckpt_path, map_location="cpu")
-        model.load_state_dict(ckpt["state_dict"], strict=False)
 
-    model.cache_teacher_features(
-        train_loader.dataset,
-        val_sketch_loader,
-        val_photo_loader,
-        batch_size=args.teacher_pretrain_batch_size,
-        workers=args.workers,
-        show_progress=args.progress,
-    )
-
-    trainer.fit(model, train_loader, [val_sketch_loader, val_photo_loader])
+if __name__ == "__main__":
+    main()

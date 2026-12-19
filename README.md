@@ -1,103 +1,113 @@
-# KD-SBIR with one selectable CLIP teacher
+# KD-SBIR training-set retrieval
 
-The `experiment/selectable-teacher` branch uses the distillation code from
-`main` at `741ea27` and the local training defaults. Select a single teacher
-for each run with `--teacher`. The student is controlled separately by
-`--backbone` and defaults to OpenAI ViT-B/32.
+Branch `experiment/teacher-seen-unseen` starts from `experiment/selectable-teacher`
+at `bd6c988`. It evaluates **only seen classes**. Use the numbers to inspect fit
+on the training set. Zero-shot generalization requires a separate experiment.
 
-| `--teacher` | Architecture | Pretrained weights | Embedding size |
-| --- | --- | --- | --- |
-| `dfn5b_h14` (default) | ViT-H/14 QuickGELU | DFN5B | 1024 |
-| `dfn2b_l14` | ViT-L/14 | DFN2B S39B | 768 |
-| `laion_h14` | ViT-H/14 | LAION-2B S32B B79K | 1024 |
-| `metaclip_l14` | ViT-L/14 | MetaCLIP FullCC | 768 |
-| `openai_l14` | ViT-L/14 | OpenAI | 768 |
-| `openai_b32` | ViT-B/32 | OpenAI | 512 |
+1. Select one teacher and one dataset split. Load the original pretrained
+   weights and train the sketch and photo prompt banks for exactly one epoch.
+2. Encode every seen sketch and every seen photo once with the final teacher.
+   Report teacher seen retrieval before distillation. Keep the image and text
+   features in memory and release the teacher.
+3. Distill into a fresh OpenAI ViT-B/32 student using the original symmetric
+   KD losses. Re-encode the same complete seen split after each student epoch.
+   The default is five student epochs. No unseen validation or best-epoch
+   selection runs.
 
-## Teacher weights
+## Colab
 
-- `--teacher_pretrain_epochs 0` uses the selected checkpoint directly. Both
-  encoders are frozen and no teacher prompts are added. This mode ignores any
-  prompt cache file and creates the teacher features in memory for the run.
-- `--teacher_pretrain_epochs 1` (default) trains independent sketch and photo
-  visual prompts for one epoch with the teacher backbone frozen. Use any
-  positive integer for more epochs. Training uses sketch-to-photo batch-hard
-  triplets and restores the prompts with the best unseen P@K.
-- The prompted mode reuses compatible features from `--teacher_cache_dir`.
-  Its cache key includes the split, data paths, model, pretrained tag, output
-  dimension and teacher settings. An incompatible explicit
-  `--teacher_cache_path` raises an error. Use `--rebuild_teacher_cache` to
-  train prompts again and replace the corresponding cache.
-
-With `openai_b32`, the teacher and default student use the same verified
-OpenAI checkpoint file. They are separate models with independent prompts.
-The teacher is released before student optimization begins.
-
-## Colab with an existing checkout
-
-Enable a GPU runtime and run this cell.
+Enable a GPU runtime. The dataset root must directly contain the `sketch`
+and `photo` folders. With an existing checkout and extracted datasets, run
 
 ```python
 %cd /content/KD-SBIR
 !git fetch origin
-!git switch experiment/selectable-teacher
-!git pull --ff-only origin experiment/selectable-teacher
-%pip install -q -r requirements.txt
+!git switch experiment/teacher-seen-unseen
+!git pull --ff-only origin experiment/teacher-seen-unseen
+!python -m venv --without-pip --system-site-packages /content/sbir-seen
+!python -m pip --python /content/sbir-seen install -q -r requirements.txt
 ```
 
-Set `TEACHER` and `PRETRAIN_EPOCHS` in the next cell. The example uses the
-original OpenAI ViT-B/32 as the teacher. Changing the epoch count to 1 enables
-teacher prompt training. The experiment name separates the resulting checkpoints.
+Choose one dataset and one teacher per invocation.
 
 ```python
-TEACHER = "openai_b32"
-PRETRAIN_EPOCHS = 0
+%cd /content/KD-SBIR
 DATASET = "sketchy_2"
-ROOT = "/content/sketchy/Sketchy"
-EXP_NAME = f"kd_{DATASET}_{TEACHER}_pre{PRETRAIN_EPOCHS}"
+TEACHER = "dfn5b_h14"
+ROOT = {
+    "sketchy_1": "/content/sketchy/Sketchy",
+    "sketchy_2": "/content/sketchy/Sketchy",
+    "tuberlin": "/content/tuberlin",
+    "quickdraw": "/content/quickdraw",
+}[DATASET]
 
-!python -m src.train \
-    --root {ROOT} --dataset {DATASET} \
-    --teacher {TEACHER} --teacher_pretrain_epochs {PRETRAIN_EPOCHS} \
-    --teacher_cache_dir /content/teacher_cache \
-    --exp_name {EXP_NAME} --progress
+!/content/sbir-seen/bin/python -u -m src.train \
+    --root {ROOT} --dataset {DATASET} --teacher {TEACHER} \
+    --teacher_pretrain_epochs 1 --teacher_pretrain_batch_size 64 \
+    --teacher_n_ctx_visual 9 --teacher_prompt_depth 12 \
+    --teacher_prompt_std 0.02 --teacher_prompt_seed 42 \
+    --teacher_prompt_lr 0.03 --teacher_momentum 0.9 --teacher_weight_decay 0.001 \
+    --teacher_prompt_gradient_checkpointing \
+    --lambda_teacher_retrieval 1.5 --teacher_triplet_margin 0.3 \
+    --backbone ViT-B/32 --epochs 5 --batch_size 64 \
+    --n_ctx_visual 3 --prompt_depth 12 \
+    --lr 0.11 --momentum 0.95 --weight_decay 1e-4 \
+    --lambda_domain 2 --lambda_modality 2 --kd_temperature 0.07 \
+    --photo_text_kd_temperature 0.15 --sketch_text_kd_temperature 0.02 \
+    --test_batch_size 128 --retrieval_chunk_size 64 --workers 4 \
+    --seed 42 --output_dir /content/seen_metrics --progress
 ```
 
-The root must contain `sketch/` and `photo/`. The available splits are
-`sketchy_1` (CLI default), `sketchy_2`, `tuberlin` and `quickdraw`. Change
-the root when switching datasets. Use `--epochs` for the student epoch count.
-The two epoch counts are independent.
+| Teacher | Backbone | Weight source |
+| --- | --- | --- |
+| `dfn5b_h14` | ViT-H/14 QuickGELU | DFN5B |
+| `dfn2b_l14` | ViT-L/14 | DFN2B s39b |
+| `laion_h14` | ViT-H/14 | LAION-2B s32b |
+| `metaclip_l14` | ViT-L/14 | MetaCLIP fullcc |
+| `openai_l14` | ViT-L/14 | OpenAI |
+| `openai_b32` | ViT-B/32 | OpenAI |
 
-## Distillation and defaults
+## Measurement protocol
 
-The frozen student encoders use separate deep visual prompts for photos and
-sketches. Text features use `a photo of a {class}.` and `a sketch of a {class}.`
-over all seen classes. Each KD term averages both directions of KL divergence.
-Both directions compare the same candidate set. The domain term always uses
-sketch queries and photo candidates.
+The seen class list excludes the selected split's held-out classes from
+`src/data_config.py`. Both stages freeze the backbone and optimize only
+their independent deep visual prompt banks. The teacher uses batch-hard
+sketch-to-photo triplets with cosine distance. Each sampled sketch has a
+random same-class photo. A batch without a negative is skipped and counted.
+Training drops partial batches. For validation, all seen sketches query all
+seen photos, including the final partial batch and unsampled photos. Each
+file occurs once in its respective list. No seen/unseen gallery mixing occurs.
 
-```text
-loss = lambda_domain * KD(sketch -> photo)
-     + lambda_modality * (KD(photo -> text) + KD(sketch -> text))
-```
+On the local Sketchy-Ext-2 copy the seen split contains 104 classes, 57,587
+sketches and 72,945 photos. At batch 64 this gives 899 full training batches.
+The 51 remaining sketches still participate in every retrieval evaluation.
+The runtime reports counts from the actual dataset.
 
-| Setting | Local default |
-| --- | --- |
-| Student epochs, batch size, workers, seed | 1, 64, 8, 42 |
-| Student tokens per layer, depth | 3, 12 |
-| Student SGD learning rate, momentum, weight decay | 0.11, 0.95, 0.0001 |
-| Teacher epochs, batch size, tokens per layer, depth | 1, 64, 9, 12 |
-| Teacher SGD learning rate, momentum, weight decay | 0.03, 0.9, 0.001 |
-| Teacher retrieval weight, triplet margin | 1.5, 0.3 |
-| Domain weight, modality weight | 2, 2 |
-| Sketch-photo, photo-text, sketch-text temperatures | 0.07, 0.15, 0.02 |
+| Split | Average precision | Precision |
+| --- | --- | --- |
+| `sketchy_1` | mAP@all | P@100 |
+| `sketchy_2` | mAP@200 | P@200 |
+| `tuberlin` | mAP@all | P@100 |
+| `quickdraw` | mAP@all | P@200 |
 
-The teacher uses `--teacher_pretrain_batch_size` for feature extraction in
-both modes. The validation batch size is `--test_batch_size` (default 1024).
-Reduce the corresponding batch size if a large teacher exceeds GPU memory.
+Cosine scores use normalized FP32 features. AP@200 follows the original
+TorchMetrics convention of averaging precision over relevant hits inside
+the first 200 ranks, with zero for no hits. Full AP ranks all photos.
+The retrieval chunk size limits simultaneous queries, preserving the entire
+gallery. Reduce it or the image encoding batch size if device memory is tight.
 
-Student checkpoints are saved in `saved_models/<exp_name>/` as the best
-unseen P@K checkpoint and `last.ckpt`. As in `main`, selecting checkpoints
-by unseen P@K uses test labels for model selection.
+## Output
 
-Run the offline tests with `python -m unittest discover -s tests -v`.
+Each run creates a timestamped directory under `--output_dir`. Both
+`metrics.csv` and `metrics.json` are updated after the teacher and after
+every student epoch. Rows give the stage, epoch, dataset, teacher, student,
+seen image counts, mAP, precision and their cutoffs. Scores are fractions
+between 0 and 1. JSON also contains the selected settings, class names,
+teacher training statistics and completion flag.
+
+The runner creates no model checkpoints, TensorBoard logs or persistent
+teacher feature files. A new run always repeats teacher prompt training.
+Pretrained backbone downloads may be reused by OpenCLIP and CLIP.
+Gradient checkpointing only recomputes activations in memory.
+
+Run small offline tests with `python -m unittest discover -s tests -v`.
