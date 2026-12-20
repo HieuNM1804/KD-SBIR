@@ -1,10 +1,7 @@
 torch
 torchvision
-pytorch-lightning
-torchmetrics
 numpy
 pillow
 ftfy
 regex
 tqdm
-tensorboard

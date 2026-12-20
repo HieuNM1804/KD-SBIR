@@ -1,5 +1,4 @@
 import os
-import glob
 import hashlib
 import numpy as np
 import torch
@@ -45,6 +44,18 @@ def normal_transform(size=224):
     ])
 
 
+def image_paths(root, mode, category):
+    directory = os.path.join(root, mode, category)
+    extensions = Image.registered_extensions()
+    with os.scandir(directory) as entries:
+        paths = sorted(entry.path for entry in entries
+                       if not entry.name.startswith(".") and entry.is_file()
+                       and os.path.splitext(entry.name)[1].lower() in extensions)
+    if not paths:
+        raise ValueError(f"No images in {directory}")
+    return paths
+
+
 class TrainDataset(torch.utils.data.Dataset):
     def __init__(self, args):
         self.seed = args.seed
@@ -53,26 +64,29 @@ class TrainDataset(torch.utils.data.Dataset):
 
         sketch_root = os.path.join(args.root, "sketch")
         excluded = set(UNSEEN_CLASSES[args.dataset]) | {".ipynb_checkpoints"}
-        self.all_categories = sorted(set(os.listdir(sketch_root)) - excluded)
+        with os.scandir(sketch_root) as entries:
+            self.all_categories = sorted(entry.name for entry in entries if entry.is_dir()
+                                         and not entry.name.startswith(".") and entry.name not in excluded)
         self.category_to_label = {
             category: label for label, category in enumerate(self.all_categories)
         }
         self.all_sketches_path = []
         self.all_photos_path = {}
+        self.all_photo_paths = []
+        self.photo_path_to_index = {}
 
         for category in self.all_categories:
-            sketch_paths = sorted(
-                glob.glob(os.path.join(args.root, "sketch", category, "*"))
-            )
-            photo_paths = sorted(
-                glob.glob(os.path.join(args.root, "photo", category, "*"))
-            )
+            sketch_paths = image_paths(args.root, "sketch", category)
+            photo_paths = image_paths(args.root, "photo", category)
             self.all_sketches_path.extend(sketch_paths)
             self.all_photos_path[category] = photo_paths
+            for path in photo_paths:
+                self.photo_path_to_index[path] = len(self.all_photo_paths)
+                self.all_photo_paths.append(path)
 
     def __len__(self):
         return len(self.all_sketches_path)
-        
+
     def __getitem__(self, sample_key):
         if isinstance(sample_key, tuple):
             epoch, index = sample_key
@@ -87,42 +101,29 @@ class TrainDataset(torch.utils.data.Dataset):
         photo_paths = self.all_photos_path[category]
         img_path = photo_paths[photo_rng.integers(len(photo_paths))]
 
-        sk_data = load_image(filepath, self.max_size)
-        img_data = load_image(img_path, self.max_size)
+        sk_data = load_image(filepath)
+        img_data = load_image(img_path)
         sk_tensor = self.normal_transform(sk_data)
         img_tensor = self.normal_transform(img_data)
 
-        return img_tensor, sk_tensor, self.category_to_label[category]
+        return img_tensor, sk_tensor, self.category_to_label[category], self.photo_path_to_index[img_path], index
 
-class ValidDataset(torch.utils.data.Dataset):
-    def __init__(self, args, mode="photo"):
-        super().__init__()
-        self.max_size = args.max_size
-        self.transform = normal_transform(self.max_size)
-        self.unseen_classes = UNSEEN_CLASSES[args.dataset]
 
-        unseen_paths = []
-        for category in self.unseen_classes:
-            paths = glob.glob(
-                os.path.join(args.root, mode, category, "*")
-            )
-            unseen_paths.extend(sorted(paths))
+class RetrievalDataset(torch.utils.data.Dataset):
+    """All images of a split, in the same order used for feature lookup."""
+    def __init__(self, paths, classes, max_size):
+        self.paths = paths
+        self.transform = normal_transform(max_size)
+        ids = {name: i for i, name in enumerate(classes)}
+        self.labels = torch.tensor([ids[os.path.basename(os.path.dirname(path))] for path in paths])
 
-        self.paths = unseen_paths
-
-    def __getitem__(self, index):
-        filepath = self.paths[index]
-        category = filepath.split(os.path.sep)[-2]
-
-        image = load_image(filepath, self.max_size)
-        image_tensor = self.transform(image)
-
-        return image_tensor, self.unseen_classes.index(category)
-    
     def __len__(self):
         return len(self.paths)
 
+    def __getitem__(self, index):
+        return self.transform(load_image(self.paths[index]))
 
-def load_image(path, _size):
+
+def load_image(path):
     with Image.open(path) as image:
         return image.convert("RGB")
