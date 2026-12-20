@@ -1,110 +1,113 @@
-# Teacher adaptation sweep
+# Prompt depth and supervision
 
-Branch `experiment/teacher-adaptation-sweep` uses `python -m src.adaptation_sweep`.
-The inherited `src.train` entry point runs the older seen-only experiment.
+[Open this experiment in Colab](https://colab.research.google.com/github/HieuNM1804/KD-SBIR/blob/experiment/prompt-depth-supervision/colab/depth_supervision.ipynb)
+
+Train one-hot and KD students at depths 3, 6, 9 and 12, plus a
+multi-positive control at depth 12. Each depth uses 3 tokens per layer
+in independent photo and sketch prompt banks. Matched runs use the
+same initialization, batches, temperatures, optimizer and schedule.
+
+- **One-hot** uses cross-entropy with the paired photo position as the sole
+  CD target, even if other photos in the minibatch have the same class.
+- **Multi-positive** averages negative log probabilities over every same-class
+  photo position in a row, then over sketches.
+- Both direct methods use class cross-entropy over all seen classes for
+  photo-text and sketch-text. Direct runs receive no teacher features.
+- **KD** uses the adaptation sweep's symmetric KL for CD and both CM terms.
+  The comparison includes the change from cross-entropy to symmetric KL.
+
+Use the explicit run names to select depths. A subset containing only direct
+runs skips loading and adapting DFN5B entirely.
 
 ## Colab
 
-Enable a GPU. The example assumes an existing checkout and the extracted
-Sketchy root containing `sketch/` and `photo/`.
+Use a GPU runtime with Sketchy extracted under `/content/sketchy/Sketchy`. Use a separate runtime if another experiment is still running.
 
 ```python
+from pathlib import Path
+import subprocess
+
+repo = Path("/content/KD-SBIR")
+branch = "experiment/prompt-depth-supervision"
+if not (repo / ".git").is_dir():
+    subprocess.run(["git", "clone", "https://github.com/HieuNM1804/KD-SBIR.git", str(repo)], check=True)
 %cd /content/KD-SBIR
-!git fetch origin
-!git switch experiment/teacher-adaptation-sweep
-!git pull --ff-only origin experiment/teacher-adaptation-sweep
+for cmd in [["fetch", "origin"], ["switch", branch], ["pull", "--ff-only", "origin", branch]]:
+    subprocess.run(["git", *cmd], check=True)
 !python -m venv --without-pip --system-site-packages /content/sbir-sweep
 !python -m pip --python /content/sbir-sweep install -q -r requirements.txt
 ```
 
 ```python
-!/content/sbir-sweep/bin/python -u -m src.adaptation_sweep \
-    --root /content/sketchy/Sketchy --dataset sketchy_2 \
-    --teacher dfn5b_h14 --backbone ViT-B/32 \
-    --points pretrained init 10 25 50 75 100 \
+DATASET = "sketchy_2"
+ROOT = "/content/sketchy/Sketchy"
+SEED = 42
+OUTPUT = "/content/depth_supervision"
+
+!/content/sbir-sweep/bin/python -u -m src.depth_supervision \
+    --root "{ROOT}" --dataset {DATASET} --teacher dfn5b_h14 --backbone ViT-B/32 \
+    --runs onehot_3 kd_3 onehot_6 kd_6 onehot_9 kd_9 onehot_12 kd_12 multi_12 \
     --teacher_pretrain_epochs 1 --teacher_pretrain_batch_size 64 \
-    --teacher_n_ctx_visual 9 --teacher_prompt_depth 12 \
-    --teacher_prompt_lr 0.03 --teacher_momentum 0.9 --teacher_weight_decay 0.001 \
-    --teacher_prompt_std 0.02 --teacher_prompt_seed 42 --teacher_prompt_gradient_checkpointing \
+    --teacher_n_ctx_visual 9 --teacher_prompt_depth 12 --teacher_prompt_std 0.02 \
+    --teacher_prompt_lr 0.03 --teacher_prompt_seed 42 --teacher_prompt_gradient_checkpointing \
+    --teacher_momentum 0.9 --teacher_weight_decay 0.001 \
     --lambda_teacher_retrieval 1.5 --teacher_triplet_margin 0.3 \
-    --epochs 5 --batch_size 64 --n_ctx_visual 3 --prompt_depth 12 \
-    --lr 0.11 --momentum 0.95 --weight_decay 1e-4 --seed 42 \
+    --epochs 5 --batch_size 64 --n_ctx_visual 3 \
+    --lr 0.11 --momentum 0.95 --weight_decay 1e-4 --seed {SEED} \
     --lambda_domain 2 --lambda_modality 2 --kd_temperature 0.07 \
     --photo_text_kd_temperature 0.15 --sketch_text_kd_temperature 0.02 \
     --test_batch_size 128 --workers 4 --retrieval_chunk_size 64 \
-    --output_dir /content/teacher_sweep --progress
+    --output_dir "{OUTPUT}" --progress
 ```
 
 ```python
 from pathlib import Path
 from zipfile import ZipFile
 from google.colab import files
+from IPython.display import Image, display
 import json, pandas as pd
 
-archive = max(Path("/content/teacher_sweep").glob("*.zip"), key=lambda p: p.stat().st_mtime)
+archive = max(Path(OUTPUT).glob("*.zip"), key=lambda p: p.stat().st_mtime)
+print(archive)
 with ZipFile(archive) as z:
-    report = json.loads(z.read("results.json"))
-    print("Complete", report["complete"], "Points", report["config"]["points"])
-    if report["summary"]:
-        display(pd.DataFrame(report["summary"])[[
-            "point", "step", "sgd_updates", "teacher_seen_mAP", "teacher_unseen_mAP",
-            "best_epoch", "student_seen_mAP", "student_unseen_mAP", "last_unseen_mAP"
+    result = json.loads(z.read("results.json"))
+    print("Complete", result["complete"], "Requested", list(result["plan"]))
+    if result["summary"]:
+        display(pd.DataFrame(result["summary"])[[
+            "point", "depth", "best_epoch", "student_seen_mAP", "student_unseen_mAP",
+            "student_unseen_precision", "last_unseen_mAP", "last_unseen_precision"
         ]])
+    if result["comparisons"]:
+        display(pd.DataFrame(result["comparisons"]).round(3))
+    if "comparison.png" in z.namelist():
+        display(Image(data=z.read("comparison.png")))
 files.download(str(archive))
 ```
 
-## Protocol
+## Reading the results
 
-Adapt the frozen DFN5B ViT-H/14 backbone once using sketch-to-photo
-batch-hard triplets. Only teacher visual prompts train. Copy prompt states
-into RAM after the indicated minibatches. The frozen backbone and fixed
-text encoder are shared across all states.
+Both encoders are frozen. The default experiment adapts DFN5B ViT-H/14
+once for one epoch with batch-hard triplets and reuses the same in-memory
+seen features across KD runs. Each student restarts the seed, original
+ViT-B/32 weights, optimizer, schedule and sampler. Initial prompt hashes
+are verified within each depth. Every epoch evaluates full seen and unseen
+galleries separately. **Unseen P@K selects the epoch**, with ties going to
+the first maximum. The same selected epoch supplies both splits.
+Use final-epoch scores for a comparison independent of this selection.
 
-| Point | Batch on Sketchy-2 | Teacher visual prompts |
-| --- | ---: | --- |
-| pretrained | 0 | Bypassed, original image encoder |
-| init | 0 | Random, before any updates |
-| 10 | 90 | After 10% of the epoch |
-| 25 | 225 | After 25% |
-| 50 | 450 | After 50% |
-| 75 | 674 | After 75% |
-| 100 | 899 | After the entire epoch |
+The timestamped ZIP refreshes after each student epoch and on completion.
+It contains results only. Original model downloads may be cached by the libraries.
 
-Fractions refer to full minibatches rounded to the nearest batch. The report
-also records actual SGD updates, single-class skips and AMP skips.
-The default run trains seven students, five epochs each. At each point it
-restarts the original OpenAI ViT-B/32, student prompts, optimizer, schedule,
-sampler and seed. A digest checks prompt initialization. Teacher features
-for all seen photos and sketches are gathered by the actual sampled indices.
-Both CD and CM use the same symmetric KL implementation as the base branch.
+- `history.csv` records every student epoch. `summary.csv` reports selected
+  and last metrics as fractions for each completed student.
+- `comparisons.csv` gives KD minus each direct method at matching depth
+  in percentage points. It appears when both runs of a pair have finished.
+- `results.json` includes split counts, teacher scores where used, configuration,
+  per-depth initialization hashes, all results and a completion flag.
+- `comparison.png` plots selected and final student mAP after all requested runs.
 
-At each point the teacher and each student epoch are evaluated on all seen
-queries against seen photos and all unseen queries against unseen photos.
-The default Sketchy-2 metrics are mAP@200 and P@200, averaged over queries.
-**The highest unseen P@200 selects the student epoch**, with the earliest
-epoch retained on ties. Both seen and unseen metrics come from that same
-epoch. Report this use of unseen labels when describing the experiment.
-Final-epoch scores are also included for a selection-free comparison.
-
-## Files
-
-The timestamped ZIP is refreshed after every evaluation. Values are fractions.
-The archive contains the following reports.
-
-- `summary.csv` gives one row per completed point. The student columns refer
-  to the selected epoch and the last columns refer to the final epoch.
-- `history.csv` contains teacher and student metrics at each point. Teacher
-  rows use epoch 0 and the step column identifies their adaptation state.
-  A full run produces 42 rows.
-- `results.json` includes the run configuration, split counts, plan, training
-  statistics, history, summary and completion flag.
-- `sweep.png` shows performance across teacher states and student mAP
-  versus teacher mAP, separately for seen and unseen classes.
-
-No checkpoint or feature files are written. Backbone weights may be downloaded
-by CLIP libraries. If interrupted, download the partial ZIP before the Colab
-session is lost. Use e.g. `--points 50 75 100` for the remaining points. This
-replays the teacher trajectory from the start and creates a separate archive.
-Preserve the original seed and other settings across partial runs.
+For a partial rerun use `--runs onehot_12 kd_12 multi_12`.
+Teacher adaptation is replayed for KD. Preserve the earlier ZIP when combining
+subsets and keep the same seed and settings.
 
 Run offline tests with `python -m unittest discover -s tests -v`.
