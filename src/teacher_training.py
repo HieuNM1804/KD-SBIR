@@ -44,7 +44,8 @@ def load_backbone(key, device):
     return teacher
 
 
-def train_teacher_prompts(cfg, teacher, prompts, train_dataset, workers, show_progress):
+def train_teacher_prompts(cfg, teacher, prompts, train_dataset, workers, show_progress,
+                          *, on_batch_end=None):
     """Keep optimizer, scaler and sampler state across all teacher epochs."""
     def encode(images, modality):
         if cfg.teacher_prompt_gradient_checkpointing and torch.is_grad_enabled():
@@ -78,6 +79,15 @@ def train_teacher_prompts(cfg, teacher, prompts, train_dataset, workers, show_pr
         enabled=teacher_device.type == "cuda",
     )
 
+    # Adaptation progress counts minibatches. GradScaler may skip an SGD
+    # update on overflow, so report actual optimizer steps separately.
+    updates = 0
+    if on_batch_end is not None:
+        def count_update(*_):
+            nonlocal updates
+            updates += 1
+        optimizer.register_step_post_hook(count_update)
+
     history = []
     for epoch in range(1, cfg.teacher_pretrain_epochs + 1):
         retrieval_total = 0.0
@@ -89,10 +99,12 @@ def train_teacher_prompts(cfg, teacher, prompts, train_dataset, workers, show_pr
             disable=not show_progress,
         )
         with torch.enable_grad():
-            for photo, sketch, _, _, labels in batches:
+            for index, (photo, sketch, _, _, labels) in enumerate(batches, 1):
                 if labels.min() == labels.max():
                     # No valid negative. The loss would be a detached zero.
                     skipped += 1
+                    if on_batch_end is not None:
+                        on_batch_end(index, updates, skipped)
                     continue
                 photo = photo.to(
                     teacher_device, dtype=teacher_dtype, non_blocking=True
@@ -122,6 +134,8 @@ def train_teacher_prompts(cfg, teacher, prompts, train_dataset, workers, show_pr
 
                 retrieval_total += retrieval.detach().item()
                 steps += 1
+                if on_batch_end is not None:
+                    on_batch_end(index, updates, skipped)
                 if show_progress:
                     batches.set_postfix(
                         T_TRI=f"{retrieval.item():.3f}",

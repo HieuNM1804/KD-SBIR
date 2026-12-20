@@ -1,122 +1,110 @@
-# KD-SBIR training-set retrieval
+# Teacher adaptation sweep
 
-Branch `experiment/teacher-seen-unseen` starts from `experiment/selectable-teacher`
-at `bd6c988`. It evaluates **only seen classes**. Use the numbers to inspect fit
-on the training set. Zero-shot generalization requires a separate experiment.
-
-1. Select one teacher and one dataset split. Load the original pretrained
-   weights and train the sketch and photo prompt banks for the requested number
-   of epochs. The default is one epoch.
-2. Encode every seen sketch and every seen photo once with the final teacher.
-   Report teacher seen retrieval before distillation. Keep the image and text
-   features in memory and release the teacher.
-3. Distill into a fresh OpenAI ViT-B/32 student using the original symmetric
-   KD losses. Re-encode the same complete seen split after each student epoch.
-   The default is five student epochs. No unseen validation or best-epoch
-   selection runs.
+Branch `experiment/teacher-adaptation-sweep` uses `python -m src.adaptation_sweep`.
+The inherited `src.train` entry point runs the older seen-only experiment.
 
 ## Colab
 
-Enable a GPU runtime. The dataset root must directly contain the `sketch`
-and `photo` folders. With an existing checkout and extracted datasets, run
+Enable a GPU. The example assumes an existing checkout and the extracted
+Sketchy root containing `sketch/` and `photo/`.
 
 ```python
 %cd /content/KD-SBIR
 !git fetch origin
-!git switch experiment/teacher-seen-unseen
-!git pull --ff-only origin experiment/teacher-seen-unseen
-!python -m venv --without-pip --system-site-packages /content/sbir-seen
-!python -m pip --python /content/sbir-seen install -q -r requirements.txt
+!git switch experiment/teacher-adaptation-sweep
+!git pull --ff-only origin experiment/teacher-adaptation-sweep
+!python -m venv --without-pip --system-site-packages /content/sbir-sweep
+!python -m pip --python /content/sbir-sweep install -q -r requirements.txt
 ```
-
-Choose one dataset and one teacher per invocation. Set `TEACHER_EPOCHS` to
-any positive integer. The example runs two teacher epochs, evaluates the
-teacher once at epoch 2 and uses those same features for student training.
-Teacher SGD keeps the configured learning rate and momentum state across
-epochs. `STUDENT_EPOCHS` controls student training independently.
 
 ```python
-%cd /content/KD-SBIR
-DATASET = "sketchy_2"
-TEACHER = "dfn5b_h14"
-TEACHER_EPOCHS = 2
-STUDENT_EPOCHS = 5
-ROOT = {
-    "sketchy_1": "/content/sketchy/Sketchy",
-    "sketchy_2": "/content/sketchy/Sketchy",
-    "tuberlin": "/content/tuberlin",
-    "quickdraw": "/content/quickdraw",
-}[DATASET]
-
-!/content/sbir-seen/bin/python -u -m src.train \
-    --root {ROOT} --dataset {DATASET} --teacher {TEACHER} \
-    --teacher_pretrain_epochs {TEACHER_EPOCHS} --teacher_pretrain_batch_size 64 \
+!/content/sbir-sweep/bin/python -u -m src.adaptation_sweep \
+    --root /content/sketchy/Sketchy --dataset sketchy_2 \
+    --teacher dfn5b_h14 --backbone ViT-B/32 \
+    --points pretrained init 10 25 50 75 100 \
+    --teacher_pretrain_epochs 1 --teacher_pretrain_batch_size 64 \
     --teacher_n_ctx_visual 9 --teacher_prompt_depth 12 \
-    --teacher_prompt_std 0.02 --teacher_prompt_seed 42 \
     --teacher_prompt_lr 0.03 --teacher_momentum 0.9 --teacher_weight_decay 0.001 \
-    --teacher_prompt_gradient_checkpointing \
+    --teacher_prompt_std 0.02 --teacher_prompt_seed 42 --teacher_prompt_gradient_checkpointing \
     --lambda_teacher_retrieval 1.5 --teacher_triplet_margin 0.3 \
-    --backbone ViT-B/32 --epochs {STUDENT_EPOCHS} --batch_size 64 \
-    --n_ctx_visual 3 --prompt_depth 12 \
-    --lr 0.11 --momentum 0.95 --weight_decay 1e-4 \
+    --epochs 5 --batch_size 64 --n_ctx_visual 3 --prompt_depth 12 \
+    --lr 0.11 --momentum 0.95 --weight_decay 1e-4 --seed 42 \
     --lambda_domain 2 --lambda_modality 2 --kd_temperature 0.07 \
     --photo_text_kd_temperature 0.15 --sketch_text_kd_temperature 0.02 \
-    --test_batch_size 128 --retrieval_chunk_size 64 --workers 4 \
-    --seed 42 --output_dir /content/seen_metrics --progress
+    --test_batch_size 128 --workers 4 --retrieval_chunk_size 64 \
+    --output_dir /content/teacher_sweep --progress
 ```
 
-| Teacher | Backbone | Weight source |
-| --- | --- | --- |
-| `dfn5b_h14` | ViT-H/14 QuickGELU | DFN5B |
-| `dfn2b_l14` | ViT-L/14 | DFN2B s39b |
-| `laion_h14` | ViT-H/14 | LAION-2B s32b |
-| `metaclip_l14` | ViT-L/14 | MetaCLIP fullcc |
-| `openai_l14` | ViT-L/14 | OpenAI |
-| `openai_b32` | ViT-B/32 | OpenAI |
+```python
+from pathlib import Path
+from zipfile import ZipFile
+from google.colab import files
+import json, pandas as pd
 
-## Measurement protocol
+archive = max(Path("/content/teacher_sweep").glob("*.zip"), key=lambda p: p.stat().st_mtime)
+with ZipFile(archive) as z:
+    report = json.loads(z.read("results.json"))
+    print("Complete", report["complete"], "Points", report["config"]["points"])
+    if report["summary"]:
+        display(pd.DataFrame(report["summary"])[[
+            "point", "step", "sgd_updates", "teacher_seen_mAP", "teacher_unseen_mAP",
+            "best_epoch", "student_seen_mAP", "student_unseen_mAP", "last_unseen_mAP"
+        ]])
+files.download(str(archive))
+```
 
-The seen class list excludes the selected split's held-out classes from
-`src/data_config.py`. Both stages freeze the backbone and optimize only
-their independent deep visual prompt banks. The teacher uses batch-hard
-sketch-to-photo triplets with cosine distance. Each sampled sketch has a
-random same-class photo. A batch without a negative is skipped and counted.
-Training drops partial batches. For validation, all seen sketches query all
-seen photos, including the final partial batch and unsampled photos. Each
-file occurs once in its respective list. No seen/unseen gallery mixing occurs.
+## Protocol
 
-On the local Sketchy-Ext-2 copy the seen split contains 104 classes, 57,587
-sketches and 72,945 photos. At batch 64 this gives 899 full training batches.
-The 51 remaining sketches still participate in every retrieval evaluation.
-The runtime reports counts from the actual dataset.
+Adapt the frozen DFN5B ViT-H/14 backbone once using sketch-to-photo
+batch-hard triplets. Only teacher visual prompts train. Copy prompt states
+into RAM after the indicated minibatches. The frozen backbone and fixed
+text encoder are shared across all states.
 
-| Split | Average precision | Precision |
-| --- | --- | --- |
-| `sketchy_1` | mAP@all | P@100 |
-| `sketchy_2` | mAP@200 | P@200 |
-| `tuberlin` | mAP@all | P@100 |
-| `quickdraw` | mAP@all | P@200 |
+| Point | Batch on Sketchy-2 | Teacher visual prompts |
+| --- | ---: | --- |
+| pretrained | 0 | Bypassed, original image encoder |
+| init | 0 | Random, before any updates |
+| 10 | 90 | After 10% of the epoch |
+| 25 | 225 | After 25% |
+| 50 | 450 | After 50% |
+| 75 | 674 | After 75% |
+| 100 | 899 | After the entire epoch |
 
-Cosine scores use normalized FP32 features. AP@200 follows the original
-TorchMetrics convention of averaging precision over relevant hits inside
-the first 200 ranks, with zero for no hits. Full AP ranks all photos.
-The retrieval chunk size limits simultaneous queries, preserving the entire
-gallery. Reduce it or the image encoding batch size if device memory is tight.
+Fractions refer to full minibatches rounded to the nearest batch. The report
+also records actual SGD updates, single-class skips and AMP skips.
+The default run trains seven students, five epochs each. At each point it
+restarts the original OpenAI ViT-B/32, student prompts, optimizer, schedule,
+sampler and seed. A digest checks prompt initialization. Teacher features
+for all seen photos and sketches are gathered by the actual sampled indices.
+Both CD and CM use the same symmetric KL implementation as the base branch.
 
-## Output
+At each point the teacher and each student epoch are evaluated on all seen
+queries against seen photos and all unseen queries against unseen photos.
+The default Sketchy-2 metrics are mAP@200 and P@200, averaged over queries.
+**The highest unseen P@200 selects the student epoch**, with the earliest
+epoch retained on ties. Both seen and unseen metrics come from that same
+epoch. Report this use of unseen labels when describing the experiment.
+Final-epoch scores are also included for a selection-free comparison.
 
-Each run creates a timestamped directory under `--output_dir`. Both
-`metrics.csv` and `metrics.json` are updated after the teacher and after
-every student epoch. Rows give the stage, epoch, dataset, teacher, student,
-seen image counts, mAP, precision and their cutoffs. Scores are fractions
-between 0 and 1. JSON also contains the selected settings, class names,
-teacher training statistics and completion flag. The teacher row always
-uses the final epoch number. `teacher_training.history` contains training
-losses for each teacher epoch. Only the final teacher is evaluated for retrieval.
+## Files
 
-The runner creates no model checkpoints, TensorBoard logs or persistent
-teacher feature files. A new run always repeats teacher prompt training.
-Pretrained backbone downloads may be reused by OpenCLIP and CLIP.
-Gradient checkpointing only recomputes activations in memory.
+The timestamped ZIP is refreshed after every evaluation. Values are fractions.
+The archive contains the following reports.
 
-Run small offline tests with `python -m unittest discover -s tests -v`.
+- `summary.csv` gives one row per completed point. The student columns refer
+  to the selected epoch and the last columns refer to the final epoch.
+- `history.csv` contains teacher and student metrics at each point. Teacher
+  rows use epoch 0 and the step column identifies their adaptation state.
+  A full run produces 42 rows.
+- `results.json` includes the run configuration, split counts, plan, training
+  statistics, history, summary and completion flag.
+- `sweep.png` shows performance across teacher states and student mAP
+  versus teacher mAP, separately for seen and unseen classes.
+
+No checkpoint or feature files are written. Backbone weights may be downloaded
+by CLIP libraries. If interrupted, download the partial ZIP before the Colab
+session is lost. Use e.g. `--points 50 75 100` for the remaining points. This
+replays the teacher trajectory from the start and creates a separate archive.
+Preserve the original seed and other settings across partial runs.
+
+Run offline tests with `python -m unittest discover -s tests -v`.

@@ -56,6 +56,25 @@ def _load_teacher(args):
     return teacher
 
 
+@torch.no_grad()
+def encode_teacher_text(teacher, classnames):
+    sketch_texts = [
+        f"a sketch of a {name.replace('_', ' ')}."
+        for name in classnames
+    ]
+    photo_texts = [
+        f"a photo of a {name.replace('_', ' ')}."
+        for name in classnames
+    ]
+    teacher_device = next(teacher.parameters()).device
+    tokens = teacher.text_tokenizer(
+        sketch_texts + photo_texts
+    ).to(teacher_device)
+    text_features = F.normalize(teacher.encode_text(tokens).float(), dim=-1)
+    class_count = len(classnames)
+    return text_features[:class_count], text_features[class_count:]
+
+
 def freeze_clip(clip_model):
     clip_model.requires_grad_(False)
 
@@ -102,6 +121,7 @@ class CustomCLIP(nn.Module):
         clip_model,
         classnames,
         teacher,
+        teacher_text=None,
     ):
         super().__init__()
         self.cfg = cfg
@@ -162,10 +182,13 @@ class CustomCLIP(nn.Module):
         # Keep the frozen teacher outside the student optimizer.
         object.__setattr__(self, "_teacher", teacher)
         self.teacher_active = True
-        self.teacher_prompts = _build_teacher_prompts(cfg, teacher)
+        self.teacher_prompts = _build_teacher_prompts(cfg, teacher) if teacher is not None else None
+        if teacher is None and self.image_text_kd_active and teacher_text is None:
+            raise ValueError("Precomputed KD requires teacher text features")
 
-        self.register_buffer("_teacher_sketch_text", None, persistent=False)
-        self.register_buffer("_teacher_photo_text", None, persistent=False)
+        sketch_text, photo_text = teacher_text or (None, None)
+        self.register_buffer("_teacher_sketch_text", sketch_text, persistent=False)
+        self.register_buffer("_teacher_photo_text", photo_text, persistent=False)
 
         print(
             "[Student] frozen text encoder with fixed modality templates; "
@@ -261,25 +284,9 @@ class CustomCLIP(nn.Module):
         if self._teacher_sketch_text is not None:
             return self._teacher_sketch_text, self._teacher_photo_text
 
-        sketch_texts = [
-            f"a sketch of a {name.replace('_', ' ')}."
-            for name in self.classnames
-        ]
-        photo_texts = [
-            f"a photo of a {name.replace('_', ' ')}."
-            for name in self.classnames
-        ]
-        teacher_device = next(self._teacher.parameters()).device
-        tokens = self._teacher.text_tokenizer(
-            sketch_texts + photo_texts
-        ).to(teacher_device)
-        with torch.no_grad():
-            text_features = F.normalize(
-                self._teacher.encode_text(tokens).float(), dim=-1
-            )
-        class_count = len(self.classnames)
-        self._teacher_sketch_text = text_features[:class_count]
-        self._teacher_photo_text = text_features[class_count:]
+        self._teacher_sketch_text, self._teacher_photo_text = encode_teacher_text(
+            self._teacher, self.classnames
+        )
         return (
             self._teacher_sketch_text,
             self._teacher_photo_text,

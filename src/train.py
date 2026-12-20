@@ -89,7 +89,7 @@ def get_loaders(args):
     return train_loader, val_sketch_loader, val_photo_loader
 
 
-def parse_args(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "--root",
@@ -227,7 +227,7 @@ def parse_args(argv=None):
     )
     parser.add_argument(
         "--teacher_pretrain_epochs", type=int, default=1,
-        help="Number of teacher epochs. Only the final epoch is evaluated and used for KD.",
+        help="Number of teacher epochs. The adaptation sweep requires one.",
     )
     parser.add_argument(
         "--teacher_pretrain_batch_size",
@@ -286,6 +286,11 @@ def parse_args(argv=None):
     parser.add_argument("--retrieval_chunk_size", type=int, default=64,
                         help="Sketch rows ranked simultaneously against all seen photos")
 
+    return parser
+
+
+def parse_args(argv=None, *, parser=None):
+    parser = parser or build_parser()
     args = parser.parse_args(argv)
     if args.teacher_prompt_seed is None:
         args.teacher_prompt_seed = args.seed
