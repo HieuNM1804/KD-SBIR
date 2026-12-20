@@ -122,6 +122,7 @@ class CustomCLIP(nn.Module):
         classnames,
         teacher,
         teacher_text=None,
+        use_teacher=True,
     ):
         super().__init__()
         self.cfg = cfg
@@ -181,10 +182,12 @@ class CustomCLIP(nn.Module):
 
         # Keep the frozen teacher outside the student optimizer.
         object.__setattr__(self, "_teacher", teacher)
-        self.teacher_active = True
+        self.teacher_active = use_teacher
         self.teacher_prompts = _build_teacher_prompts(cfg, teacher) if teacher is not None else None
-        if teacher is None and self.image_text_kd_active and teacher_text is None:
+        if use_teacher and teacher is None and self.image_text_kd_active and teacher_text is None:
             raise ValueError("Precomputed KD requires teacher text features")
+        if not use_teacher and (teacher is not None or teacher_text is not None):
+            raise ValueError("Direct supervision takes no teacher inputs")
 
         sketch_text, photo_text = teacher_text or (None, None)
         self.register_buffer("_teacher_sketch_text", sketch_text, persistent=False)
@@ -197,12 +200,12 @@ class CustomCLIP(nn.Module):
             f"prompt_depth={prompt_depth}"
         )
         print(
-            "[Domain KD] sketch-photo branch -> "
-            f"active={self.teacher_active}, lambda={cfg.lambda_domain}, "
+            f"[Domain {'KD' if use_teacher else 'CE'}] sketch-photo branch -> "
+            f"active={cfg.lambda_domain > 0}, lambda={cfg.lambda_domain}, "
             f"temperature={cfg.kd_temperature}"
         )
         print(
-            "[Modality KD] photo-text + sketch-text -> "
+            f"[Modality {'KD' if use_teacher else 'CE'}] photo-text + sketch-text -> "
             f"lambda={cfg.lambda_modality}, "
             f"photo_temperature={cfg.photo_text_kd_temperature}, "
             f"sketch_temperature={cfg.sketch_text_kd_temperature}"

@@ -139,16 +139,16 @@ class Evaluation:
         return result, features["seen"] if teacher else None
 
 
-def fit_student(args, point, data, text, evaluation, report, device):
+def fit_student(args, point, data, text, evaluation, report, device, *, objective=None, use_teacher=True):
     seed_everything(args.seed)
     batches = loader(args, data, training=True)
     model = CustomCLIP(args, _load_clip_model(args.backbone), data.all_categories,
-                       teacher=None, teacher_text=text).to(device)
+                       teacher=None, teacher_text=text, use_teacher=use_teacher).to(device)
     params = [p for p in model.parameters() if p.requires_grad]
     digest = hashlib.sha256()
     for param in params:
         digest.update(param.detach().cpu().numpy().tobytes())
-    report.check_initialization(digest.hexdigest())
+    report.check_initialization(digest.hexdigest(), args.prompt_depth)
     optimizer = torch.optim.SGD(params, lr=args.lr, momentum=args.momentum, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=5, gamma=0.1)
     for epoch in range(1, args.epochs + 1):
@@ -157,11 +157,17 @@ def fit_student(args, point, data, text, evaluation, report, device):
         totals = torch.zeros(3, dtype=torch.float64, device=device)
         for batch in tqdm(batches, desc=tag, disable=not args.progress):
             optimizer.zero_grad(set_to_none=True)
-            features = model(tuple(x.to(device, non_blocking=True) for x in batch))
-            loss, parts = loss_fn(args, features)
+            inputs = tuple(x.to(device, non_blocking=True) for x in batch)
+            features = model(inputs)
+            if objective is None:
+                loss, parts = loss_fn(args, features)
+                domain, modality = parts["domain_kd"], parts["modality_kd"]
+            else:
+                domain, modality = objective(args, features, inputs[-1])
+                loss = args.lambda_domain * domain + args.lambda_modality * modality
             loss.backward()
             optimizer.step()
-            totals += torch.stack([loss, parts["domain_kd"], parts["modality_kd"]]).detach()
+            totals += torch.stack([loss, domain, modality]).detach()
         loss, cd, cm = (totals / len(batches)).tolist()
         if not all(map(math.isfinite, (loss, cd, cm))):
             raise FloatingPointError(f"Invalid loss at {tag}")

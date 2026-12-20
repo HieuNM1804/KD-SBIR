@@ -74,7 +74,7 @@ class SweepReport:
         self.archive = self.directory.parent / (self.directory.name + ".zip")
         print(f"[Output] {self.directory.resolve()}", flush=True)
 
-    def check_initialization(self, digest):
+    def check_initialization(self, digest, depth):
         if self.initialization is None:
             self.initialization = digest
         if self.initialization != digest:
@@ -90,11 +90,15 @@ class SweepReport:
                 row[f"{split}_{key}"] = scores[split][key]
         self.history.append(row)
         if epoch == self.args.epochs:
-            teacher, *students = [r for r in self.history if r["point"] == point]
+            entries = [r for r in self.history if r["point"] == point]
+            students = [r for r in entries if r["stage"] == "student"]
             best = max(students, key=lambda r: r["unseen_precision"])
             result = dict(**self.plan[point], map_at=row["map_at"], p_at=row["p_at"],
                           best_epoch=best["epoch"], last_epoch=epoch)
-            for prefix, entry in (("teacher", teacher), ("student", best), ("last", row)):
+            selected = [("student", best), ("last", row)]
+            if entries[0]["stage"] == "teacher":
+                selected.insert(0, ("teacher", entries[0]))
+            for prefix, entry in selected:
                 for split in ("seen", "unseen"):
                     for key in ("mAP", "precision"):
                         result[f"{prefix}_{split}_{key}"] = entry[f"{split}_{key}"]
@@ -117,7 +121,8 @@ class SweepReport:
         # Keep the last valid archive intact if the runtime is interrupted.
         temp = self.directory / "archive.tmp"
         with ZipFile(temp, "w", ZIP_DEFLATED) as archive:
-            for name in ("results.json", "history.csv", "summary.csv", "sweep.png"):
+            for name in ("results.json", "history.csv", "summary.csv", "sweep.png",
+                         "comparisons.csv", "comparison.png"):
                 path = self.directory / name
                 if path.is_file():
                     archive.write(path, arcname=name)
