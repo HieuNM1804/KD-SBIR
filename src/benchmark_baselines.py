@@ -136,7 +136,7 @@ class SeCo(nn.Module):
 
 class CachedSeCo(nn.Module):
     """Materialize the exact inputs to the upstream visual towers once per modality."""
-    def __init__(self, original, example):
+    def __init__(self, original, example, *, sketch_only=False):
         super().__init__()
         self.sketch = original.sk_encoder
         self.photo = original.ph_encoder
@@ -144,7 +144,7 @@ class CachedSeCo(nn.Module):
         self.mix = original.image_adapter_m
         self.contexts = {}
         self.max_error = {}
-        for modality in ("sketch", "photo"):
+        for modality in (("sketch",) if sketch_only else ("sketch", "photo")):
             def remember(_module, inputs):
                 self.contexts[modality] = (inputs[1], inputs[2])
 

@@ -16,6 +16,7 @@ from src.cost_runtime import dataset_directory, ensure_models, models_directory,
 from src.encoder_cost_models import SPECS, load_model, parameter_counts, set_precision, vit_flops
 from src.sketchy_latency import (
     build_gallery, make_protocol, measure_e2e, measure_encoder, preprocessing, profile_flops,
+    synthetic_gallery, REFERENCE_GALLERY_SIZE,
 )
 
 
@@ -27,7 +28,11 @@ def parse_args(argv=None):
     parser.add_argument("--download-mode", choices=("online", "offline"), default="online")
     parser.add_argument("--models", nargs="+", choices=tuple(LABELS), default=list(LABELS))
     parser.add_argument("--devices", nargs="+", choices=("cuda", "cpu"), default=["cuda", "cpu"])
-    parser.add_argument("--e2e-device", choices=("cuda", "cpu"), default="cuda")
+    parser.add_argument("--e2e-device", choices=("cuda", "cpu"))
+    parser.add_argument("--synthetic-gallery", action="store_true",
+                        help="Search 12,552 seeded, normalized random vectors. Still uses real sketches.")
+    parser.add_argument("--e2e-only", action="store_true",
+                        help="Skip encoder timing and FLOP profiling. Load models only on the E2E device.")
     parser.add_argument("--gpu-precision", choices=("fp16", "fp32"), default="fp16")
     parser.add_argument("--cpu-precision", choices=("fp16", "fp32"), default="fp16")
     parser.add_argument("--cpu-threads", type=int, default=8)
@@ -43,10 +48,14 @@ def parse_args(argv=None):
     parser.add_argument("--clip-prompts", type=Path, help="Optional main student checkpoint")
     parser.add_argument("--tiny-prompts", type=Path, help="Optional TinyCLIP student checkpoint")
     args = parser.parse_args(argv)
+    if args.e2e_device is None:
+        args.e2e_device = args.devices[0] if args.e2e_only else "cuda"
     if args.e2e_device not in args.devices:
         parser.error("--e2e-device must also be in --devices")
     if len(set(args.devices)) != len(args.devices) or len(set(args.models)) != len(args.models):
         parser.error("List each model and device only once")
+    if args.e2e_only:
+        args.devices = [args.e2e_device]
     for stage, default in (("gpu", 1000), ("cpu", 100), ("e2e", 1000)):
         key = f"{stage}_iterations"
         if getattr(args, key) is None:
@@ -86,7 +95,7 @@ def load_group(key, args, protocol, files, device, precision, example):
     model = baseline(key, files[key], weights, protocol.seen, device, precision, args.seed)
     variants = {key: model} if key in args.models else {}
     if key == "seco" and "seco_cached" in args.models:
-        variants["seco_cached"] = CachedSeCo(model, example).eval()
+        variants["seco_cached"] = CachedSeCo(model, example, sketch_only=args.synthetic_gallery).eval()
     return {
         name: (encoder, dict(parameters=encoder.counts(), flops=baseline_flops(name, len(protocol.seen)),
                              prompt_source="upstream initialization, no fine-tuning",
@@ -116,6 +125,8 @@ def run_group(key, args, files, protocol, device_name, output, report):
             raise RuntimeError(f"{name} parameter counts differ across devices")
         if name == "seco_cached":
             details.setdefault("cache_max_abs_error", {})[device_name] = model.max_error
+        if args.e2e_only:
+            continue
         print(f"  {LABELS[name]} | {details['parameters']['query_parameters']/1e6:.3f} M | "
               f"{details['flops']['total']/1e9:.3f} GFLOPs | encoder", flush=True)
         iterations = args.gpu_iterations if device_name == "cuda" else args.cpu_iterations
@@ -128,15 +139,19 @@ def run_group(key, args, files, protocol, device_name, output, report):
 
     if device_name != args.e2e_device:
         return
-    # Only the two SeCo variants share actual embeddings. Other methods use
-    # the same ordered photo files but always encode them with their own tower.
     builder = next(iter(variants))
-    gallery, duration = build_gallery(variants[builder][0], protocol.photos, transform,
-                                      device, dtype, args.gallery_batch_size, args.workers)
-    print(f"  Gallery {tuple(gallery.shape)} built in {duration:.2f} s (excluded)", flush=True)
+    if args.synthetic_gallery:
+        dim = SPECS[report["models"][builder]["backbone"]]["dim"]
+        gallery, duration, digest = synthetic_gallery(dim, device, args.seed)
+        origin = dict(kind="synthetic", seed=args.seed, sha256=digest, encoded_by=None)
+    else:
+        gallery, duration = build_gallery(variants[builder][0], protocol.photos, transform,
+                                          device, dtype, args.gallery_batch_size, args.workers)
+        origin = dict(kind="real", encoded_by=builder)
+    print(f"  Gallery {origin['kind']} {tuple(gallery.shape)} built in {duration:.2f} s (excluded)", flush=True)
     for name, (model, _) in variants.items():
         details = report["models"][name]
-        details["gallery"] = dict(encoded_by=builder, seconds=duration,
+        details["gallery"] = dict(**origin, seconds=duration,
                                   rows=len(gallery), dim=gallery.shape[1])
         print(f"  {LABELS[name]} | E2E {device_name}", flush=True)
         values = measure_e2e(model, protocol, transform, gallery, dtype)
@@ -154,21 +169,22 @@ def main(argv=None):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cudnn.benchmark = False
-    args.root = dataset_directory(args.root)
+    args.root = dataset_directory(args.root, synthetic=args.synthetic_gallery)
     args.models_root = models_directory(args.models_root)
     args.output_dir = args.output_dir or working_directory() / "sketchy2_benchmark"
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     env = environment()
     print(*device_lines(env, config), sep="\n", flush=True)
-    protocol = make_protocol(args.root, args.warmup, args.e2e_iterations, args.seed)
+    protocol = make_protocol(args.root, args.warmup, args.e2e_iterations, args.seed,
+                             synthetic=args.synthetic_gallery)
     manifest = protocol.manifest()
-    if (protocol.sketch_count, len(protocol.photos)) != (12694, 12552):
+    if (protocol.sketch_count, manifest["gallery_size"]) != (12694, REFERENCE_GALLERY_SIZE):
         print("Warning: counts differ from the reference split (12,694 sketches / 12,552 photos). "
               "Check your dataset before reporting timings.", flush=True)
-    print(f"Sketchy-Ext-2 | {protocol.sketch_count} sketches | {len(protocol.photos)} photos | "
-          f"gallery paths SHA256 {manifest['gallery_paths_sha256']}", flush=True)
+    print(f"Sketchy-Ext-2 | {protocol.sketch_count} sketches | "
+          f"{manifest['gallery_size']} {manifest['gallery_type']} gallery vectors", flush=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
-    output = args.output_dir / stamp
+    output = args.output_dir / (("synthetic_" if args.synthetic_gallery else "") + stamp)
     output.mkdir(parents=True)
     print("Results", output, flush=True)
     groups = list(dict.fromkeys("seco" if key == "seco_cached" else key for key in args.models))
@@ -180,7 +196,8 @@ def main(argv=None):
         conventions=dict(
             parameters="Parameters on the sketch query path, excluding photo-only and training weights",
             flops="2 FLOPs/MAC, convolution, linear, QK, AV and projection products, per sketch",
-            encoder="Synchronized median of normalized batch-1 encoder on a resident 224x224 tensor",
+            encoder="Not timed" if args.e2e_only else "Synchronized median of normalized batch-1 encoder on a resident 224x224 tensor",
+            gallery="Seeded random Gaussian FP32 rows with unit L2 norm" if args.synthetic_gallery else "Real photo embeddings",
             e2e="Primed filesystem, file open to sorted scores and indices on CPU, one sketch at a time",
             accuracy="No training and no retrieval accuracy evaluation",
         ),
@@ -196,8 +213,9 @@ def main(argv=None):
                 gc.collect()
                 if device_name == "cuda":
                     torch.cuda.empty_cache()
+        required = ("e2e",) if args.e2e_only else (*args.devices, "e2e", "profile")
         report["complete"] = all(
-            all(stage in report["models"][name] for stage in (*args.devices, "e2e", "profile"))
+            all(stage in report["models"][name] for stage in required)
             for name in args.models)
         if not report["complete"]:
             raise RuntimeError("Incomplete benchmark")

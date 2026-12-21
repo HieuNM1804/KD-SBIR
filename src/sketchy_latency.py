@@ -16,6 +16,7 @@ from src.data_config import UNSEEN_CLASSES
 from src.dataset import load_image, normal_transform
 
 TOP_K = 200
+REFERENCE_GALLERY_SIZE = 12552
 IMAGE_SIZE = 224
 
 
@@ -37,6 +38,7 @@ class Protocol:
     warmup: list
     queries: list
     sketch_count: int
+    synthetic: bool = False
 
     def manifest(self):
         relative = lambda paths: [p.relative_to(self.root).as_posix() for p in paths]
@@ -44,14 +46,16 @@ class Protocol:
         return dict(
             split="sketchy_2", seen_classes=self.seen,
             unseen_classes=UNSEEN_CLASSES["sketchy_2"], unseen_sketch_count=self.sketch_count,
-            gallery_size=len(gallery), gallery_paths=gallery,
-            gallery_paths_sha256=hashlib.sha256("\n".join(gallery).encode()).hexdigest(),
+            gallery_type="synthetic" if self.synthetic else "real",
+            gallery_size=REFERENCE_GALLERY_SIZE if self.synthetic else len(gallery),
+            gallery_paths=gallery,
+            gallery_paths_sha256=None if self.synthetic else hashlib.sha256("\n".join(gallery).encode()).hexdigest(),
             warmup_paths=relative(self.warmup), measured_paths=relative(self.queries),
             top_k=TOP_K, search="cosine on resident FP32 vectors, sorted top-200",
         )
 
 
-def make_protocol(root, warmup=30, iterations=100, seed=42):
+def make_protocol(root, warmup=30, iterations=100, seed=42, *, synthetic=False):
     root = Path(root)
     unseen = UNSEEN_CLASSES["sketchy_2"]
     seen = sorted(p.name for p in (root / "sketch").iterdir()
@@ -71,13 +75,14 @@ def make_protocol(root, warmup=30, iterations=100, seed=42):
             result.extend(files)
         return result
 
-    photos, sketches = paths("photo"), paths("sketch")
-    if len(photos) < TOP_K:
+    photos = [] if synthetic else paths("photo")
+    sketches = paths("sketch")
+    if not synthetic and len(photos) < TOP_K:
         raise ValueError(f"Only {len(photos)} gallery photos for top-{TOP_K}")
     if warmup + iterations > len(sketches):
         raise ValueError("Not enough distinct sketches for warm-up and measured queries")
     chosen = random.Random(seed).sample(sketches, warmup + iterations)
-    return Protocol(root, seen, photos, chosen[:warmup], chosen[warmup:], len(sketches))
+    return Protocol(root, seen, photos, chosen[:warmup], chosen[warmup:], len(sketches), synthetic)
 
 
 class GalleryPhotos(Dataset):
@@ -109,6 +114,19 @@ def statistics_ms(samples):
 def validate(features):
     if (not torch.isfinite(features).all() or (features.float().norm(dim=-1) == 0).any()):
         raise ValueError("Nonfinite or zero feature encountered")
+
+
+@torch.inference_mode()
+def synthetic_gallery(dim, device, seed):
+    """Same FP32 bank for every encoder of a given width, independent of model RNG."""
+    start = time.perf_counter()
+    rng = torch.Generator(device="cpu").manual_seed(seed)
+    vectors = torch.randn(REFERENCE_GALLERY_SIZE, dim, generator=rng, device="cpu", dtype=torch.float32)
+    gallery = F.normalize(vectors, dim=1).contiguous()
+    fingerprint = hashlib.sha256(memoryview(gallery.numpy())).hexdigest()
+    gallery = gallery.to(device)
+    sync(gallery.device)
+    return gallery, time.perf_counter() - start, fingerprint
 
 
 @torch.inference_mode()

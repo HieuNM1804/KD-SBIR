@@ -6,7 +6,7 @@ SeCo variant run in a single process on one host. Nothing is trained.
 
 ## Colab
 
-Enable a GPU and extract Sketchy so that `/content/sketchy/Sketchy` contains
+For the default GPU run, extract Sketchy so that `/content/sketchy/Sketchy` contains
 `sketch/` and `photo/`. Use a fresh checkout or the existing one.
 
 ```python
@@ -57,7 +57,53 @@ For CPU-only testing use `--devices cpu --e2e-device cpu`. A missing CUDA device
 causes an error when CUDA is requested. Precision never silently changes.
 CPU FP16 can be slow, especially for the uncached SeCo text transformer.
 
-## Results
+## CPU E2E with a synthetic gallery
+
+Run the installation cell above in a CPU runtime. The Sketchy root only
+needs the `sketch/` hierarchy, including the 104 seen class names used by
+SeCo. This configuration measures a **synthetic-gallery latency proxy**.
+Use a separate table from the full real-gallery benchmark.
+
+```python
+%cd /content/KD-SBIR
+!/content/sbir-bench/bin/python -u -m src.benchmark_sketchy2 \
+    --root /content/sketchy/Sketchy \
+    --models clipat seco_cached clip_b32 tinyclip_61m dfn5b_h14 \
+    --devices cpu --e2e-device cpu --e2e-only --synthetic-gallery \
+    --cpu-precision fp16 --cpu-threads 8 --warmup 30 --e2e-iterations 50 \
+    --seed 42 --output-dir /content/cpu_synthetic
+```
+
+The 30 warm-up and 50 measured sketch files are real, distinct and shared
+across methods. Each timed call opens and decodes the file, preprocesses
+it, runs the actual sketch encoder and searches 12,552 resident FP32
+vectors by cosine similarity with sorted top-200 scores and indices.
+P95 is sensitive to outliers at 50 samples.
+
+- `--synthetic-gallery` skips all gallery photo reads and encoding. A private
+  seeded CPU generator samples independent standard Gaussian rows, followed
+  by L2 normalization. The four 512-dimensional models see identical vectors.
+  DFN5B uses 1,024 dimensions. Each bank's seed, shape and checksum appear in
+  `summary.json`. Vector generation and model initialization are outside timing.
+  The score distribution can affect top-K latency. The vector IDs have no
+  photo labels, and no accuracy can be measured with this gallery.
+- `--e2e-only` skips standalone encoder timings and FLOP profiling. Only the
+  E2E device is loaded. Omitting both switches preserves the default protocol.
+- The synthetic result directory starts with `synthetic_`. Both CSV files
+  and the Markdown and JSON reports identify the synthetic protocol.
+
+```python
+from pathlib import Path
+import json, shutil
+from google.colab import files
+
+run = max(Path("/content/cpu_synthetic").glob("synthetic_*"), key=lambda p: p.stat().st_mtime)
+report = json.loads((run / "summary.json").read_text())
+print("Complete", report["complete"])
+files.download(shutil.make_archive("/content/cpu_synthetic_results", "zip", run))
+```
+
+## Default benchmark results
 
 Each invocation writes a separate timestamped folder under the output path.
 

@@ -22,6 +22,7 @@ from src.data_config import UNSEEN_CLASSES
 from src.encoder_cost_models import SPECS, parameter_counts, vit_flops
 from src.sketchy_latency import (
     build_gallery, make_protocol, measure_e2e, preprocessing, profile_flops, retrieve, statistics_ms,
+    synthetic_gallery,
 )
 
 
@@ -119,6 +120,61 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(failed["complete"])
         self.assertIn("cpu", failed["models"]["seco"])
         self.assertIn("failure", failed["error"])
+
+    def test_synthetic_gallery_norm_reproducibility_and_rng(self):
+        state = torch.get_rng_state()
+        x, _, digest = synthetic_gallery(512, torch.device("cpu"), 42)
+        self.assertEqual(x.shape, (12552, 512))
+        self.assertEqual(x.dtype, torch.float32)
+        torch.testing.assert_close(x.norm(dim=1), torch.ones(12552))
+        self.assertEqual(digest, synthetic_gallery(512, "cpu", 42)[2])
+        self.assertNotEqual(digest, synthetic_gallery(512, "cpu", 43)[2])
+        self.assertEqual(synthetic_gallery(1024, "cpu", 42)[0].shape, (12552, 1024))
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+
+    def test_cpu_synthetic_e2e_only_real_sketches_without_photos(self):
+        class SketchOnly(nn.Module):
+            def forward(self, images, modality):
+                if modality != "sketch":
+                    raise AssertionError("Unexpected photo encoding")
+                return images.mean((1, 2, 3))[:, None].expand(-1, 512)
+
+        options = ["--root", str(self.root), "--output-dir", str(self.root / "synthetic"),
+                   "--models", "clip_b32", "--cpu-threads", "2", "--e2e-device", "cpu",
+                   "--synthetic-gallery", "--e2e-only", "--warmup", "1", "--e2e-iterations", "3"]
+        model = SketchOnly()
+        meta = dict(parameters={"query_parameters": 1}, flops={"total": 2})
+        reference = make_protocol(self.root, 1, 3).queries
+        photos = self.root / "photo"
+        hidden = self.root / "hidden"
+        photos.rename(hidden)
+        try:
+            with (patch.object(bench, "prepare", return_value={}),
+                  patch.object(bench, "load_group", return_value={"clip_b32": (model, meta)}),
+                  patch.object(bench, "profile_flops", side_effect=AssertionError("profile")),
+                  patch.object(bench, "build_gallery", side_effect=AssertionError("photo gallery")),
+                  patch.object(bench, "measure_encoder", side_effect=AssertionError("encoder")),
+                  contextlib.redirect_stdout(io.StringIO())):
+                bench.main(options)
+        finally:
+            hidden.rename(photos)
+        output, = (self.root / "synthetic").iterdir()
+        report = json.loads((output / "summary.json").read_text())
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["config"]["devices"], ["cpu"])
+        self.assertEqual(report["protocol"]["measured_paths"],
+                         [p.relative_to(self.root).as_posix() for p in reference])
+        self.assertEqual(report["protocol"]["gallery_paths"], [])
+        self.assertEqual(report["protocol"]["gallery_size"], 12552)
+        self.assertEqual(report["protocol"]["gallery_type"], "synthetic")
+        self.assertEqual(report["models"]["clip_b32"]["gallery"]["dim"], 512)
+        self.assertNotIn("cpu", report["models"]["clip_b32"])
+        self.assertIn("synthetic vectors", (output / "benchmark.csv").read_text())
+        self.assertNotIn("CPU encoder", (output / "benchmark.md").read_text())
+        with (output / "samples.csv").open() as f:
+            samples = list(csv.DictReader(f))
+        self.assertEqual(len(samples), 3)
+        self.assertTrue(all(row["stage"] == "e2e_synthetic" for row in samples))
 
 
 class ModelTests(unittest.TestCase):

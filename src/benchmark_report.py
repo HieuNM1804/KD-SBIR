@@ -64,9 +64,9 @@ def environment():
 
 def device_lines(env, cfg):
     counts = []
-    if "cuda" in cfg["devices"]:
+    if "cuda" in cfg["devices"] and not cfg.get("e2e_only"):
         counts.append(f"GPU encoder {cfg['gpu_iterations']}")
-    if "cpu" in cfg["devices"]:
+    if "cpu" in cfg["devices"] and not cfg.get("e2e_only"):
         counts.append(f"CPU encoder {cfg['cpu_iterations']}")
     counts.append(f"E2E {cfg['e2e_iterations']} queries")
     return [
@@ -75,7 +75,7 @@ def device_lines(env, cfg):
         f"NVIDIA device, driver, memory | {env.get('nvidia_smi', 'unavailable')}",
         f"CPU {env['cpu']} | {env['cpu_threads']} threads | {cfg['cpu_precision']}",
         f"PyTorch {env['packages']['torch']} | Python {env['python']} | {env['platform']}",
-        f"Encoder batch 1 | E2E {cfg['e2e_device']} | {cfg['warmup']} warm-up per stage | all times in ms",
+        f"Batch 1 | E2E {cfg['e2e_device']} | {cfg['warmup']} warm-up per stage | all times in ms",
         "Measured | " + " | ".join(counts),
     ]
 
@@ -102,8 +102,18 @@ def save(output, report):
 
     atomic_text("summary.json", json.dumps(report, indent=2, allow_nan=False) + "\n")
     rows = table(report)
+    headers = list(HEADERS)
+    cfg = report["config"]
+    synthetic = cfg.get("synthetic_gallery", False)
+    kind = "synthetic vectors" if synthetic else "real photo embeddings"
+    if cfg.get("e2e_only"):
+        headers = [headers[0], *headers[-2:]]
+        rows = [[row[0], *row[-2:]] for row in rows]
+    if synthetic or cfg.get("e2e_only"):
+        headers += ["Gallery", "E2E device"]
+        rows = [row + [kind, cfg["e2e_device"]] for row in rows]
     with (output / "benchmark.csv").open("w", newline="", encoding="utf-8") as file:
-        csv.writer(file).writerows([HEADERS, *rows])
+        csv.writer(file).writerows([headers, *rows])
     with (output / "samples.csv").open("w", newline="", encoding="utf-8") as file:
         writer = csv.writer(file)
         writer.writerow(["model", "stage", "device", "sample", "query", "ms"])
@@ -113,15 +123,20 @@ def save(output, report):
                     e2e = stage == "e2e"
                     device = report["config"]["e2e_device"] if e2e else stage
                     path = report["protocol"]["measured_paths"][i] if e2e else ""
-                    writer.writerow([key, "e2e" if e2e else "encoder", device, i, path, value])
+                    stage_name = ("e2e_synthetic" if synthetic else "e2e") if e2e else "encoder"
+                    writer.writerow([key, stage_name, device, i, path, value])
     state = "Complete" if report["complete"] else "Partial"
     lines = [f"# Sketchy-Ext-2 inference | {state}", ""]
     lines.extend("- " + line for line in device_lines(report["environment"], report["config"]))
-    lines.extend([f"- {report['protocol']['gallery_size']} unseen photos, cosine top-200",
+    lines.extend([f"- {report['protocol']['gallery_size']} {kind}, cosine top-200",
                   "- Timing only. See summary.json for prompt and weight sources.", ""])
-    for row in (HEADERS, ["---"] + ["---:"] * 6, *rows):
+    for row in (headers, ["---"] + ["---:"] * (len(headers) - 1), *rows):
         lines.append("| " + " | ".join(row) + " |")
-    lines.extend(["", "Encoder columns show median latency with the input on the device.",
+    if synthetic:
+        lines.append("\nSynthetic gallery timing only. Retrieved IDs do not correspond to real photos.")
+    if not cfg.get("e2e_only"):
+        lines.append("\nEncoder columns show median latency with the input on the device.")
+    lines.extend(["",
                   "E2E includes opening and decoding a sketch, preprocessing, transfer, encoding, "
                   "search and returning scores and indices to the CPU. Gallery creation is separate.",
                   "SeCo-SBIR includes text inference over the seen classes. The cached variant "

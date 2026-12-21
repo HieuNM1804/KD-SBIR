@@ -13,11 +13,13 @@ def models_directory(explicit=None):
     return Path(explicit).resolve() if explicit else working_directory() / "encoder_cost_models"
 
 
-def dataset_directory(explicit=None):
+def dataset_directory(explicit=None, *, synthetic=False):
     candidates = [Path(explicit)] if explicit else [Path("/content/sketchy/Sketchy"), Path("/content/Sketchy")]
     for path in candidates:
-        if (path / "sketch").is_dir() and (path / "photo").is_dir():
+        if (path / "sketch").is_dir() and (synthetic or (path / "photo").is_dir()):
             return path.resolve()
+    if synthetic:
+        raise FileNotFoundError("Pass --root pointing to the Sketchy folder containing sketch/")
     raise FileNotFoundError("Pass --root pointing to the Sketchy folder containing sketch/ and photo/")
 
 
