@@ -11,3 +11,4 @@ ftfy
 regex
 tqdm
 matplotlib>=3.7
+filelock

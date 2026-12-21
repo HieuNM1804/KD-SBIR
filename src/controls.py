@@ -5,6 +5,7 @@ from src.adaptation_sweep import (
 from src.dataset import TrainDataset
 from src.model import _build_teacher_prompts, _load_teacher, encode_teacher_text
 from src.sweep_report import SweepReport, write_csv
+from src.image_cache import attach_cache
 
 import copy
 import math
@@ -35,6 +36,10 @@ class ComparisonReport(SweepReport):
             raise RuntimeError(f"Student initialization changed at depth {depth}")
 
     def save(self, complete):
+        # Independent GPU workers can finish in any order.
+        order = {point: i for i, point in enumerate(self.plan)}
+        self.summary.sort(key=lambda row: order[row["point"]])
+        self.history.sort(key=lambda row: (order[row["point"]], row["epoch"]))
         completed = {row["point"]: row for row in self.summary}
         comparisons = []
         for row in self.summary:
@@ -66,9 +71,11 @@ def plot_comparison(rows, dataset, output):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(1, 2, figsize=(12, max(3.8, len(rows) * .6)), layout="constrained")
+    splits = ("seen", "unseen") if "student_seen_mAP" in rows[0] else ("unseen",)
+    fig, axes = plt.subplots(1, len(splits), figsize=(6 * len(splits), max(3.8, len(rows) * .6)),
+                             layout="constrained", squeeze=False)
     fig.suptitle(f"{dataset}   /   Student mAP@{rows[0]['map_at']} (%)")
-    for ax, split in zip(axes, ("seen", "unseen")):
+    for ax, split in zip(axes[0], splits):
         for i, row in enumerate(rows):
             best = row[f"student_{split}_mAP"] * 100
             last = row[f"last_{split}_mAP"] * 100
@@ -108,6 +115,15 @@ def compare_students(args, plan, make_objective, device):
         raise ValueError("Need at least two seen classes and one full student batch")
     evaluation = Evaluation(args, data)
     report = ComparisonReport(args, plan, evaluation, device)
+    if args.skip_seen_eval:
+        print("[Evaluation] Unseen only. All seen training pairs remain eligible.", flush=True)
+    if args.image_cache_dir:
+        attach_cache(args, data, evaluation)
+    if args.gpus == 2:
+        from src.parallel_direct import run_parallel
+        run_parallel(args, plan, data, evaluation, report)
+        report.finish()
+        return report
     if any(r["use_teacher"] for r in plan.values()):
         text, bank = prepare_teacher(args, data, evaluation, report, device)
         # Keep the original dataset free of teacher tensors for direct supervision.

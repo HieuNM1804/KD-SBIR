@@ -64,7 +64,7 @@ class SweepReport:
         self.summary = []
         self.metadata = dict(
             config=vars(args), plan=plan, classes=evaluation.classes, counts=evaluation.counts,
-            selection="Highest student unseen P@K, earliest epoch on ties. Both splits use that epoch.",
+            selection="Highest student unseen P@K, earliest epoch on ties. Report all evaluated splits at that epoch.",
             hardware=torch.cuda.get_device_name(device) if device.type == "cuda" else "CPU",
             torch_version=str(torch.__version__),
         )
@@ -85,7 +85,7 @@ class SweepReport:
                    epoch=epoch, map_at=scores["unseen"]["map_at"], p_at=scores["unseen"]["p_at"],
                    steps=None, lr=None, loss=None, cd=None, cm=None)
         row.update(stats or {})
-        for split in ("seen", "unseen"):
+        for split in scores:
             for key in ("mAP", "precision"):
                 row[f"{split}_{key}"] = scores[split][key]
         self.history.append(row)
@@ -99,7 +99,7 @@ class SweepReport:
             if entries[0]["stage"] == "teacher":
                 selected.insert(0, ("teacher", entries[0]))
             for prefix, entry in selected:
-                for split in ("seen", "unseen"):
+                for split in scores:
                     for key in ("mAP", "precision"):
                         result[f"{prefix}_{split}_{key}"] = entry[f"{split}_{key}"]
             self.summary.append(result)

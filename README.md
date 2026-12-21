@@ -19,6 +19,46 @@ same initialization, batches, temperatures, optimizer and schedule.
 Use the explicit run names to select depths. A subset containing only direct
 runs skips loading and adapting DFN5B entirely.
 
+## Kaggle with two GPUs, direct training only
+
+Use [the Kaggle notebook](kaggle/direct_depth.ipynb) with the T4 x2 runtime.
+From an existing checkout of this branch with the environment installed:
+
+```python
+%cd /kaggle/working/KD-SBIR
+ROOT = "/kaggle/input/datasets/b20dccn616nguynhutun/sketchy/Sketchy"
+OUTPUT = "/kaggle/working/direct_depth_fast"
+CACHE = "/kaggle/temp/sketchy_rgb"
+
+!/kaggle/working/sbir-env/bin/python -u -m src.depth_supervision \
+    --root "{ROOT}" --dataset sketchy_2 \
+    --runs onehot_3 onehot_6 onehot_9 onehot_12 \
+    --gpus 2 --image_cache_dir "{CACHE}" --cache_workers 16 --skip_seen_eval \
+    --epochs 5 --batch_size 64 --test_batch_size 128 --workers 2 \
+    --n_ctx_visual 3 --lr 0.11 --momentum 0.95 --weight_decay 1e-4 \
+    --lambda_domain 2 --lambda_modality 2 --kd_temperature 0.07 \
+    --photo_text_kd_temperature 0.15 --sketch_text_kd_temperature 0.02 \
+    --retrieval_chunk_size 64 --seed 42 --output_dir "{OUTPUT}" --progress
+```
+
+- The first pass builds one shared disk cache with the same PIL RGB conversion
+  and resize as training. It needs about 21.84 GiB for 155,778 Sketchy images.
+  A partial build continues at the last complete image. Paths, file sizes,
+  modification times, resolution and library versions identify the cache.
+  Use a new cache directory if replacing files without changing that metadata.
+  Cache files stay outside the results ZIP. Local temporary storage may disappear
+  when the session ends.
+- GPU 0 runs depths 3 and 12. GPU 1 runs 6 and 9. Each uses its own SGD,
+  seed, sampler and batch of 64. A single parent writes the combined ZIP
+  after every epoch. Use `--gpus 1` for sequential training.
+- `--skip_seen_eval` leaves all training pairs intact. It omits seen
+  encoding, retrieval and metric columns. Only unseen sketches and photos
+  are evaluated, with both selected and final scores kept. Removing this
+  flag restores full seen evaluation.
+- Each listed run starts from scratch. If interrupted, retain the partial ZIP
+  and use `--runs` with just the unfinished names. The notebook trains no KD
+  or multi-positive models. The general Colab example below runs all nine.
+
 ## Colab
 
 Use a GPU runtime with Sketchy extracted under `/content/sketchy/Sketchy`. Use a separate runtime if another experiment is still running.

@@ -26,7 +26,20 @@ def arguments(argv=None):
     names = list(conditions())
     parser.add_argument("--runs", choices=names, nargs="+", default=names,
                         help="Run all comparisons or any subset using explicit method_depth names.")
+    parser.add_argument("--gpus", type=int, choices=(1, 2), default=1,
+                        help="Use two GPUs for independent direct-supervision runs")
+    parser.add_argument("--image_cache_dir", help="Local directory for resized uint8 images")
+    parser.add_argument("--cache_workers", type=int, default=16, help="Parallel image cache builders")
+    parser.add_argument("--skip_seen_eval", action="store_true",
+                        help="Evaluate only unseen classes after each direct-supervision epoch")
     args = control_args(parser, argv)
+    if args.cache_workers < 1:
+        parser.error("--cache_workers must be positive")
+    if args.gpus == 2 and len(args.runs) < 2:
+        parser.error("Supply at least two student runs or use --gpus 1")
+    if (args.gpus == 2 or args.skip_seen_eval or args.image_cache_dir) and any(
+            conditions()[name]["use_teacher"] for name in args.runs):
+        parser.error("The fast path is for direct supervision. Pass --runs onehot_3 onehot_6 onehot_9 onehot_12")
     if len(set(args.runs)) != len(args.runs):
         parser.error("Repeated run")
     if args.prompt_depth != 12:
@@ -72,4 +85,6 @@ if __name__ == "__main__":
     args = arguments()
     if not torch.cuda.is_available():
         raise RuntimeError("Enable a GPU runtime")
+    if torch.cuda.device_count() < args.gpus:
+        raise RuntimeError("Select two GPUs in Kaggle or use --gpus 1")
     run(args, torch.device("cuda"))

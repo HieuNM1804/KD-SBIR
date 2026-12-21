@@ -76,6 +76,7 @@ class TrainDataset(torch.utils.data.Dataset):
         self.photo_path_to_index = {}
         self.teacher_sketch_features = None
         self.teacher_photo_features = None
+        self.cache = None
 
         for category in self.all_categories:
             sketch_paths = image_paths(args.root, "sketch", category)
@@ -111,10 +112,12 @@ class TrainDataset(torch.utils.data.Dataset):
         photo_paths = self.all_photos_path[category]
         img_path = photo_paths[photo_rng.integers(len(photo_paths))]
 
-        sk_data = load_image(filepath, self.max_size)
-        img_data = load_image(img_path, self.max_size)
-        sk_tensor = self.normal_transform(sk_data)
-        img_tensor = self.normal_transform(img_data)
+        if self.cache is None:
+            sk_tensor = self.normal_transform(load_image(filepath, self.max_size))
+            img_tensor = self.normal_transform(load_image(img_path, self.max_size))
+        else:
+            sk_tensor = self.cache[filepath]
+            img_tensor = self.cache[img_path]
 
         if self.teacher_sketch_features is None:
             teacher_sketch_feature = torch.empty(0)
@@ -137,6 +140,7 @@ class TrainDataset(torch.utils.data.Dataset):
 class TeacherFeatureDataset(torch.utils.data.Dataset):
     def __init__(self, paths, max_size):
         self.paths = paths
+        self.cache = None
         self.max_size = max_size
         self.transform = normal_transform(self.max_size)
 
@@ -144,6 +148,8 @@ class TeacherFeatureDataset(torch.utils.data.Dataset):
         return len(self.paths)
 
     def __getitem__(self, index):
+        if self.cache is not None:
+            return self.cache[self.paths[index]]
         image = load_image(self.paths[index], self.max_size)
         return self.transform(image)
 

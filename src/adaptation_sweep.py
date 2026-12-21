@@ -4,6 +4,8 @@ from src.train import build_parser, parse_args, seed_everything, seed_worker
 import hashlib
 import math
 from pathlib import Path
+import sys
+from time import monotonic
 
 import torch
 from torch.utils.data import DataLoader
@@ -12,6 +14,7 @@ from tqdm.auto import tqdm
 from src.data_config import UNSEEN_CLASSES
 from src.dataset import TrainDataset, TeacherFeatureDataset, WorkerInvariantSampler, image_paths
 from src.losses import loss_fn
+from src.image_cache import normalization_table, to_device
 from src.model import CustomCLIP, _build_teacher_prompts, _load_clip_model, _load_teacher, encode_teacher_text
 from src.sweep_report import SweepReport
 from src.teacher_retrieval import retrieval_metrics
@@ -87,6 +90,9 @@ def loader(args, data, training=False):
         num_workers=args.workers, worker_init_fn=seed_worker,
         persistent_workers=args.workers > 0, pin_memory=torch.cuda.is_available(),
         prefetch_factor=1 if args.workers else None,
+        # A spawned training process would otherwise spawn its CPU-only loader
+        # workers as well and import the full training stack in each worker.
+        multiprocessing_context="fork" if sys.platform == "linux" and args.workers else None,
     )
 
 
@@ -97,6 +103,8 @@ class Evaluation:
         self.args = args
         self.classes = {"seen": train.all_categories, "unseen": UNSEEN_CLASSES[args.dataset]}
         self.labels = {"seen": {}, "unseen": {}}
+        self.skip_seen = getattr(args, "skip_seen_eval", False)
+        self.datasets = {}
         self.loaders = {}
         self.counts = {}
         for mode, seen_paths in (("sketch", train.all_sketches_path), ("photo", train.all_photo_paths)):
@@ -107,8 +115,9 @@ class Evaluation:
                 ]
                 ids = {name: i for i, name in enumerate(names)}
                 self.labels[split][mode] = torch.tensor([ids[Path(p).parent.name] for p in files])
-                paths.extend(files)
-            self.loaders[mode] = loader(args, TeacherFeatureDataset(paths, args.max_size))
+                if split != "seen" or not self.skip_seen:
+                    paths.extend(files)
+            self.datasets[mode] = TeacherFeatureDataset(paths, args.max_size)
         for split, labels in self.labels.items():
             self.counts[split] = dict(classes=len(self.classes[split]), sketches=len(labels["sketch"]),
                                       photos=len(labels["photo"]))
@@ -118,17 +127,22 @@ class Evaluation:
     def measure(self, encode, device, tag, *, teacher=False):
         args = self.args
         features = {"seen": {}, "unseen": {}}
+        if not self.loaders:
+            self.loaders = {mode: loader(args, data) for mode, data in self.datasets.items()}
+        table = normalization_table(device) if self.datasets["sketch"].cache is not None else None
         for mode, batches in self.loaders.items():
             blocks = []
             for images in tqdm(batches, desc=f"{tag} {mode}", disable=not args.progress):
-                output = encode(images.to(device, non_blocking=True), mode)
+                output = encode(to_device(images, device, table), mode)
                 blocks.append(output.half().cpu() if teacher else output.cpu())
-            n = len(self.labels["seen"][mode])
+            n = 0 if self.skip_seen else len(self.labels["seen"][mode])
             bank = torch.cat(blocks)
             features["seen"][mode] = bank[:n]
             features["unseen"][mode] = bank[n:]
         result = {}
         for split, labels in self.labels.items():
+            if self.skip_seen and split == "seen":
+                continue
             scores = retrieval_metrics(
                 features[split]["sketch"], features[split]["photo"].to(device),
                 labels["sketch"], labels["photo"], args.dataset, args.retrieval_chunk_size, args.progress,
@@ -142,6 +156,7 @@ class Evaluation:
 def fit_student(args, point, data, text, evaluation, report, device, *, objective=None, use_teacher=True):
     seed_everything(args.seed)
     batches = loader(args, data, training=True)
+    table = normalization_table(device) if data.cache is not None else None
     model = CustomCLIP(args, _load_clip_model(args.backbone), data.all_categories,
                        teacher=None, teacher_text=text, use_teacher=use_teacher).to(device)
     params = [p for p in model.parameters() if p.requires_grad]
@@ -155,9 +170,11 @@ def fit_student(args, point, data, text, evaluation, report, device, *, objectiv
         tag = f"Student {point} epoch {epoch}"
         model.train()
         totals = torch.zeros(3, dtype=torch.float64, device=device)
-        for batch in tqdm(batches, desc=tag, disable=not args.progress):
+        parallel = getattr(args, "gpus", 1) > 1
+        started = monotonic()
+        for step, batch in enumerate(tqdm(batches, desc=tag, disable=not args.progress or parallel), 1):
             optimizer.zero_grad(set_to_none=True)
-            inputs = tuple(x.to(device, non_blocking=True) for x in batch)
+            inputs = tuple(to_device(x, device, table) for x in batch)
             features = model(inputs)
             if objective is None:
                 loss, parts = loss_fn(args, features)
@@ -168,6 +185,10 @@ def fit_student(args, point, data, text, evaluation, report, device, *, objectiv
             loss.backward()
             optimizer.step()
             totals += torch.stack([loss, domain, modality]).detach()
+            if parallel and args.progress and (step == 1 or step % 100 == 0 or step == len(batches)):
+                avg = totals[0].item() / step
+                print(f"[{device} {tag}] {step}/{len(batches)} | loss={avg:.4f} | "
+                      f"{step / (monotonic() - started):.2f} batches/s", flush=True)
         loss, cd, cm = (totals / len(batches)).tolist()
         if not all(map(math.isfinite, (loss, cd, cm))):
             raise FloatingPointError(f"Invalid loss at {tag}")
